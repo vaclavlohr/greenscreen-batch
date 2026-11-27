@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 
 import cv2
 import numpy as np
-from PIL import Image, ImageCms, ImageColor, ImageOps
+from PIL import Image, ImageCms, ImageColor, ImageDraw, ImageOps
 
 
 FORMATS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
@@ -54,6 +54,31 @@ def remove_green(photo, soft_green, strong_green, spill, clear_top):
     result = np.dstack((red, np.rint(green), blue, alpha)).astype(np.uint8)
     result[alpha == 0] = 0
     return Image.fromarray(result)
+
+
+def clear_regions(photo, regions):
+    """Remove polygons specified in relative image coordinates (0 to 1)."""
+    if not regions:
+        return photo
+    mask = Image.new("L", photo.size, 255)
+    draw = ImageDraw.Draw(mask)
+    for region in regions:
+        draw.polygon([(round(x * (photo.width - 1)), round(y * (photo.height - 1)))
+                      for x, y in region], fill=0)
+    result = Image.new("RGBA", photo.size)
+    result.paste(photo, mask=mask)
+    return result
+
+
+def composite(photo, background):
+    if background is None:
+        return photo
+    if isinstance(background, Image.Image):
+        canvas = ImageOps.fit(background.convert("RGB"), photo.size, method=Image.Resampling.LANCZOS)
+    else:
+        canvas = Image.new("RGB", photo.size, background)
+    canvas.paste(photo, mask=photo.getchannel("A"))
+    return canvas
 
 
 def save_png(image, path, overwrite):
@@ -162,15 +187,7 @@ def main():
                 continue
             photo = load_photo(source)
             result = remove_green(photo, args.soft_green, args.strong_green, args.spill, args.clear_top)
-            if background is not None:
-                canvas = ImageOps.fit(background, photo.size, method=Image.Resampling.LANCZOS)
-            elif args.background is not None:
-                canvas = Image.new("RGB", photo.size, args.background)
-            else:
-                canvas = None
-            if canvas is not None:
-                canvas.paste(result, mask=result.getchannel("A"))
-                result = canvas
+            result = composite(result, background if background is not None else args.background)
 
             if save_png(result, destination, args.overwrite):
                 saved += 1

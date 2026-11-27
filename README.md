@@ -2,15 +2,27 @@
 
 Skript zpracuje jednu fotografii nebo celou složku lokálně. Podporuje JPEG, PNG, WebP, TIFF a BMP. Výstupem je PNG s průhledným pozadím v původním rozlišení po zohlednění orientace fotografie. Barevná maska ponechá běžné popředí, například koberec, a změkčí přechod na hranách.
 
-## Instalace
+## Aplikace pro Windows
+
+Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/v1.0.0/Greenscreen.exe) a spusťte ji dvojklikem. Python ani připojení k internetu nejsou pro práci s fotografiemi potřeba. Program je bez digitálního podpisu.
+
+1. Přidejte jednotlivé fotografie nebo celou složku. Každá fotografie má vlastní nastavení a výběry.
+2. Pro nepravidelný pruh nad plátnem zvolte **Mnohoúhelník** a klikejte na jeho vrcholy v náhledu. Dokončete ho pravým tlačítkem nebo klávesou Enter. Pro jednoduché plochy použijte **Obdélník** a tažení myší. Oblasti můžete přidávat opakovaně.
+3. Přepínačem **Originál** porovnejte výsledek s původní fotkou. Dolaďte parametry klíčování a případně je použijte u všech snímků. Ručně označené oblasti přitom zůstanou u jednotlivých fotografií.
+4. Zvolte průhledné, jednobarevné nebo obrazové pozadí. Potom vyberte **Exportovat tuto fotku** nebo **Exportovat vše** a určete cílovou složku.
+
+Přepínač **Odstranit zelenou** lze vypnout, pokud chcete měnit pouze ručně označené oblasti. Klávesa Esc zruší rozpracovaný výběr. Aplikace exportuje nové PNG v plném rozlišení a k názvu přidá `-bez-pozadi`. Při opakovaném exportu přidá číselnou příponu. Výběry jsou dostupné po dobu otevření aplikace.
+
+## Spuštění ze zdrojového kódu
 
 Je potřeba Python 3.10 nebo novější. Příkazy spusť ve složce s repozitářem. Ve Windows lze místo `python` použít `py`.
 
 ```sh
 python -m pip install -r requirements.txt
+python greenscreen_gui.py
 ```
 
-## Použití
+## Příkazová řádka
 
 Zpracování celé složky `fotky` s uložením do `vysledek`:
 
