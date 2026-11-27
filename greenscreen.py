@@ -10,7 +10,7 @@ from tempfile import NamedTemporaryFile
 
 import cv2
 import numpy as np
-from PIL import Image, ImageCms, ImageColor, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageCms, ImageColor, ImageDraw, ImageOps
 
 
 FORMATS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff", ".bmp"}
@@ -32,7 +32,7 @@ def load_photo(path):
         return rgba
 
 
-def remove_green(photo, soft_green, strong_green, spill, clear_top):
+def remove_green(photo, soft_green, strong_green, spill, clear_top, dark_green=False):
     pixels = np.asarray(photo, dtype=np.float32)
     red, green, blue, original_alpha = pixels.transpose(2, 0, 1)
     excess = green - np.maximum(red, blue)
@@ -42,6 +42,13 @@ def remove_green(photo, soft_green, strong_green, spill, clear_top):
     strength = np.clip((excess - soft_green) / (strong_green - soft_green), 0, 1)
     saturation = np.clip((relative_excess - 0.07) / 0.10, 0, 1)
     key = np.minimum(strength, saturation)
+    if dark_green:
+        # Ve stínu je absolutní rozdíl malý i u sytého plátna. Vyžadujeme
+        # výraznější relativní převahu zelené a účinek zeslabíme na světle.
+        dark_strength = np.clip((excess - 3) / 9, 0, 1)
+        dark_saturation = np.clip((relative_excess - 0.19) / 0.13, 0, 1)
+        shadow = np.clip((140 - green) / 60, 0, 1)
+        key = np.maximum(key, np.minimum(dark_strength, dark_saturation) * shadow)
     alpha = np.rint(original_alpha * (1 - key)).astype(np.uint8)
     alpha[:round(photo.height * clear_top / 100)] = 0
 
@@ -56,25 +63,77 @@ def remove_green(photo, soft_green, strong_green, spill, clear_top):
     return Image.fromarray(result)
 
 
-def clear_regions(photo, regions):
-    """Remove polygons specified in relative image coordinates (0 to 1)."""
-    if not regions:
-        return photo
-    mask = Image.new("L", photo.size, 255)
-    draw = ImageDraw.Draw(mask)
+def region_mask(size, regions):
+    """Build a union of weighted polygons, with a transition outside each edge."""
+    width, height = size
+    mask = Image.new("L", size)
     for region in regions:
-        draw.polygon([(round(x * (photo.width - 1)), round(y * (photo.height - 1)))
-                      for x, y in region], fill=0)
-    result = Image.new("RGBA", photo.size)
-    result.paste(photo, mask=mask)
-    return result
+        points = [(round(x * (width - 1)), round(y * (height - 1))) for x, y in region.points]
+        radius = min(size) * region.feather / 100
+        margin = int(np.ceil(radius))
+        left = max(0, min(x for x, _ in points) - margin)
+        top = max(0, min(y for _, y in points) - margin)
+        right = min(width, max(x for x, _ in points) + margin + 1)
+        bottom = min(height, max(y for _, y in points) + margin + 1)
+        box = (left, top, right, bottom)
+        patch = Image.new("L", (right - left, bottom - top))
+        ImageDraw.Draw(patch).polygon([(x - left, y - top) for x, y in points], fill=255)
+        if radius > 1:
+            outside = np.asarray(ImageChops.invert(patch))
+            distance = cv2.distanceTransform(outside, cv2.DIST_L2, 5)
+            weight = np.clip(1 - distance / radius, 0, 1)
+            patch = Image.fromarray(np.rint(255 * weight).astype(np.uint8))
+        if region.strength < 100:
+            patch = patch.point([round(value * region.strength / 100) for value in range(256)])
+        mask.paste(ImageChops.lighter(mask.crop(box), patch), box)
+    return mask
 
 
-def composite(photo, background):
+def apply_regions(photo, original, regions):
+    protected = [region for region in regions if region.protect]
+    kept = [region for region in regions if region.keep]
+    erased = [region for region in regions if not region.protect and not region.keep]
+    if protected and photo is not original:
+        protection = region_mask(photo.size, protected)
+        restored = Image.composite(original.convert("RGBa"), photo.convert("RGBa"), protection).convert("RGBA")
+        # Ponechat přesné hodnoty mimo přechod, i u už průhledných PNG.
+        photo = photo.copy()
+        photo.paste(restored, mask=protection.point([0] + [255] * 255))
+        photo.paste(original, mask=protection.point([0] * 255 + [255]))
+    if kept or erased:
+        alpha = photo.getchannel("A")
+        if kept:
+            alpha = ImageChops.multiply(alpha, region_mask(photo.size, kept))
+        if erased:
+            alpha = ImageChops.multiply(alpha, ImageChops.invert(region_mask(photo.size, erased)))
+        photo = photo.copy()
+        photo.putalpha(alpha)
+        photo.paste((0, 0, 0, 0), mask=alpha.point([255] + [0] * 255))
+    return photo
+
+
+def background_extent(size, background_size, zoom):
+    width, height = size
+    scale = max(width / background_size[0], height / background_size[1]) * zoom
+    return tuple(dimension * scale for dimension in background_size)
+
+
+def fit_layer(layer, size, zoom, position):
+    width, height = background_extent(size, layer.size, zoom)
+    crop_width = min(layer.width, size[0] * layer.width / width)
+    crop_height = min(layer.height, size[1] * layer.height / height)
+    left = (layer.width - crop_width) * position[0]
+    top = (layer.height - crop_height) * position[1]
+    box = (left, top, min(left + crop_width, layer.width), min(top + crop_height, layer.height))
+    return layer.resize(size, Image.Resampling.LANCZOS, box=box)
+
+
+def composite(photo, background, zoom=1, position=(0.5, 0.5)):
     if background is None:
         return photo
     if isinstance(background, Image.Image):
-        canvas = ImageOps.fit(background.convert("RGB"), photo.size, method=Image.Resampling.LANCZOS)
+        backdrop = background if background.mode == "RGB" else background.convert("RGB")
+        canvas = fit_layer(backdrop, photo.size, zoom, position)
     else:
         canvas = Image.new("RGB", photo.size, background)
     canvas.paste(photo, mask=photo.getchannel("A"))

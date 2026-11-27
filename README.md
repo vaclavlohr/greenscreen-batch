@@ -4,14 +4,21 @@ Skript zpracuje jednu fotografii nebo celou složku lokálně. Podporuje JPEG, P
 
 ## Aplikace pro Windows
 
-Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/v1.0.0/Greenscreen.exe) a spusťte ji dvojklikem. Python ani připojení k internetu nejsou pro práci s fotografiemi potřeba. Program je bez digitálního podpisu.
+Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/v1.1.0/Greenscreen.exe) a spusťte ji dvojklikem. Python ani připojení k internetu nejsou pro práci s fotografiemi potřeba. Program je bez digitálního podpisu.
 
 1. Přidejte jednotlivé fotografie nebo celou složku. Každá fotografie má vlastní nastavení a výběry.
-2. Pro nepravidelný pruh nad plátnem zvolte **Mnohoúhelník** a klikejte na jeho vrcholy v náhledu. Dokončete ho pravým tlačítkem nebo klávesou Enter. Pro jednoduché plochy použijte **Obdélník** a tažení myší. Oblasti můžete přidávat opakovaně.
-3. Přepínačem **Originál** porovnejte výsledek s původní fotkou. Dolaďte parametry klíčování a případně je použijte u všech snímků. Ručně označené oblasti přitom zůstanou u jednotlivých fotografií.
-4. Zvolte průhledné, jednobarevné nebo obrazové pozadí. Potom vyberte **Exportovat tuto fotku** nebo **Exportovat vše** a určete cílovou složku.
+2. V **Maskách** odstraňte zbytky místnosti. **Mnohoúhelník** dokončete pravým tlačítkem nebo klávesou Enter. **Obdélník** vyznačte tažením myši. Klávesa Esc zruší rozpracovaný výběr.
+3. V **Pozadí** vyberte obrázek nebo barvu. Tažením v náhledu obrázek posunete, kolečkem přiblížíte. Tlačítkem **Použít vrstvy u všech** přenesete pozadí a případnou přední vrstvu na zbytek dávky. Ruční masky přitom zůstanou u jednotlivých fotografií.
+4. V **Barvách** můžete přizpůsobit jas a teplotu barev popředí. Přepínačem **Originál** porovnáte výsledek se vstupem. Pak použijte **Exportovat tuto fotku** nebo **Exportovat vše**.
 
-Přepínač **Odstranit zelenou** lze vypnout, pokud chcete měnit pouze ručně označené oblasti. Klávesa Esc zruší rozpracovaný výběr. Aplikace exportuje nové PNG v plném rozlišení a k názvu přidá `-bez-pozadi`. Při opakovaném exportu přidá číselnou příponu. Výběry jsou dostupné po dobu otevření aplikace.
+Aplikace exportuje PNG v plném rozlišení. K názvu přidá `-bez-pozadi` a při opakovaném exportu i číselnou příponu. Výběry a vrstvy jsou dostupné po dobu otevření aplikace.
+
+### Deka, rekvizity a přední vrstva
+
+- **Ohnutý lem deky:** Zvolte **Ořez nad hranou** a naklikejte novou hranu v každém viditelném úseku zvlášť. **Ořez pod hranou** slouží například k odstranění podlahy před dekou. Nastavení **Změkčení hrany** určuje šířku přechodu v procentech kratší strany fotky. Hodnota `0` vytvoří ostrý ořez. Volbou **Doladit poslední oblast** lze nastavení opět použít na poslední dokončený výběr.
+- **Odstranění celé deky:** Vyberte **Ponechat pouze výběr**, naklikejte obrys postav a rekvizit. Pokud jsou oddělené, můžete přidat další výběry. Vnitřní mezery vyznačte pomocí **Odstranit oblast**.
+- **Tmavé plátno a zelené rekvizity:** Na původní fotografii zapněte podle potřeby **Citlivější klíčování ve stínu**. Pláštěnku nebo část deštníku označte jako **Chránit před klíčováním**. Pod `100 %` se v označené oblasti částečně prolne původní obraz s výsledkem klíčování. Režim **Automaticky** u vstupu s průhledností klíčování přeskočí. Pro dohledání zbytků lze zvolit **Zapnuto**. Pro obnovení již odstraněných detailů otevřete původní fotografii.
+- **Voda před plameňákem, mlha nebo sníh:** Vedle pozadí načtěte průhledné PNG přes **Přidat vrstvu před fotku**. Pro vzájemné zarovnání použijte obrázek pozadí a přední vrstvu se stejným poměrem stran. Program vrstvy skládá z vybraných obrázků. Odlesky, vlnky a stíny musí obsahovat použité vrstvy.
 
 ## Spuštění ze zdrojového kódu
 

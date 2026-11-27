@@ -58,14 +58,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Greenscreen-Windows-x64
-      - name: Publish first Windows release
+      - name: Publish Windows 1.1.0
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view v1.0.0 --repo "$GH_REPO" >/dev/null 2>&1; then
+          if gh release view v1.1.0 --repo "$GH_REPO" >/dev/null 2>&1; then
             exit 0
           fi
-          gh release create v1.0.0 'Greenscreen.exe#Greenscreen.exe (Windows x64)' \
-            --repo "$GH_REPO" --target "$GITHUB_SHA" --title 'Greenscreen 1.0.0 pro Windows' \
-            --notes 'Přenosná aplikace pro hromadné odstranění zeleného pozadí s náhledem a ručními oblastmi pro každou fotografii.'
+          gh release create v1.1.0 'Greenscreen.exe#Greenscreen.exe (Windows x64)' \
+            --repo "$GH_REPO" --target "$GITHUB_SHA" --title 'Greenscreen 1.1.0 pro Windows' \
+            --notes 'Měkký ořez deky, ochrana zelených rekvizit, citlivější klíčování stínů, samostatné pozadí pro každý snímek a průhledná vrstva před popředím.'

@@ -1,6 +1,6 @@
 """Grafické zpracování fotografií se zeleným pozadím."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory
@@ -12,7 +12,7 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from PIL import Image, ImageCms, ImageDraw, ImageOps, ImageTk
 
-from greenscreen import FORMATS, clear_regions, composite, load_photo, remove_green, save_png
+from greenscreen import FORMATS, apply_regions, background_extent, composite, fit_layer, load_photo, remove_green, save_png
 
 
 IMAGE_ERROR = (OSError, ValueError, ImageCms.PyCMSError, Image.DecompressionBombError)
@@ -22,20 +22,71 @@ FILE_TYPES = [("Fotografie", " ".join(f"*{extension}" for extension in sorted(FO
 
 @dataclass(frozen=True)
 class Settings:
-    green_key: bool = True
+    green_key: str = "Automaticky"
+    dark_green: bool = False
     soft_green: int = 8
     strong_green: int = 45
     spill: int = 85
     clear_top: float = 0
+    brightness: int = 0
+    warmth: int = 0
+
+    def resolved(self, photo):
+        if self.green_key != "Automaticky":
+            return self
+        green_key = "Zapnuto" if photo.getchannel("A").getextrema()[0] == 255 else "Vypnuto"
+        return replace(self, green_key=green_key)
 
     def render(self, photo, regions):
-        if self.green_key:
-            photo = remove_green(photo, self.soft_green, self.strong_green, self.spill / 100, self.clear_top)
-        elif self.clear_top:
-            photo = photo.copy()
+        keyed = photo
+        if self.resolved(photo).green_key == "Zapnuto":
+            keyed = remove_green(photo, self.soft_green, self.strong_green, self.spill / 100, 0, self.dark_green)
+        keyed = apply_regions(keyed, photo, regions)
+        if self.clear_top:
+            keyed = keyed.copy()
             top = round(photo.height * self.clear_top / 100)
-            photo.paste((0, 0, 0, 0), (0, 0, photo.width, top))
-        return clear_regions(photo, regions)
+            keyed.paste((0, 0, 0, 0), (0, 0, photo.width, top))
+        if self.brightness or self.warmth:
+            light = 1 + self.brightness / 100
+            warm = self.warmth / 200
+            lut = [max(0, min(255, round(value * (light + tint))))
+                   for tint in (warm, 0, -warm) for value in range(256)]
+            lut.extend(range(256))
+            keyed = keyed.point(lut)
+        return keyed
+
+
+@dataclass(frozen=True)
+class Region:
+    points: tuple
+    protect: bool = False
+    feather: float = 0
+    strength: int = 100
+    keep: bool = False
+
+
+@dataclass(frozen=True)
+class Background:
+    content: Image.Image | tuple | None = None
+    label: str = "Průhledné"
+    zoom: float = 1
+    position: tuple = (0.5, 0.5)
+    overlay: Image.Image | None = None
+    overlay_label: str = ""
+
+    @property
+    def image(self):
+        return self.content if isinstance(self.content, Image.Image) else self.overlay
+
+    def render(self, photo):
+        result = composite(photo, self.content, self.zoom, self.position)
+        if self.overlay is not None:
+            layer = fit_layer(self.overlay, photo.size, self.zoom, self.position)
+            if result.mode == "RGB":
+                result.paste(layer, mask=layer.getchannel("A"))
+            else:
+                result = Image.alpha_composite(result, layer)
+        return result
 
 
 @dataclass
@@ -43,6 +94,7 @@ class Photo:
     path: Path
     settings: Settings = field(default_factory=Settings)
     regions: list = field(default_factory=list)
+    background: Background = field(default_factory=Background)
 
 
 def rectangle(start, end):
@@ -62,7 +114,7 @@ def checkerboard(size):
     return board
 
 
-def export_batch(photos, folder, background, events):
+def export_batch(photos, folder, events):
     errors = []
     saved = 0
     source_paths = {photo.path for photo in photos}
@@ -70,7 +122,7 @@ def export_batch(photos, folder, background, events):
         events.put(("progress", number, photo.path.name))
         try:
             result = photo.settings.render(load_photo(photo.path), photo.regions)
-            result = composite(result, background)
+            result = photo.background.render(result)
             base = f"{photo.path.stem}-bez-pozadi"
             index = 1
             while True:
@@ -96,7 +148,11 @@ class GreenscreenApp:
         self.photos = []
         self.current = None
         self.source = None
-        self.background = None
+        self.preview_source = None
+        self.preview_size = None
+        self.preview_edit = None
+        self.preview_state = None
+        self.default_green_key = "Zapnuto"
         self.preview_image = None
         self.bounds = None
         self.preview_job = None
@@ -104,6 +160,7 @@ class GreenscreenApp:
         self.points = []
         self.drag_start = None
         self.region_outline = None
+        self.background_drag = None
         self.events = Queue()
         self.exporting = False
 
@@ -113,17 +170,26 @@ class GreenscreenApp:
         self.outlines = tk.BooleanVar(value=True)
         self.tool = tk.StringVar(value="polygon")
         self.background_label = tk.StringVar(value="Průhledné")
+        self.overlay_label = tk.StringVar()
+        self.feather = tk.DoubleVar(value=0.7)
+        self.mask_action = tk.StringVar(value="erase")
+        self.protect_strength = tk.IntVar(value=100)
+        self.zoom = tk.DoubleVar(value=100)
         defaults = Settings()
         self.controls = {
-            "green_key": tk.BooleanVar(value=defaults.green_key),
+            "green_key": tk.StringVar(value=defaults.green_key),
+            "dark_green": tk.BooleanVar(value=defaults.dark_green),
             "soft_green": tk.IntVar(value=defaults.soft_green),
             "strong_green": tk.IntVar(value=defaults.strong_green),
             "spill": tk.IntVar(value=defaults.spill),
             "clear_top": tk.DoubleVar(value=defaults.clear_top),
+            "brightness": tk.IntVar(value=defaults.brightness),
+            "warmth": tk.IntVar(value=defaults.warmth),
         }
         self.build()
         for variable in self.controls.values():
             variable.trace_add("write", self.settings_changed)
+        self.zoom.trace_add("write", self.zoom_changed)
         self.select_photo()
 
     def build(self):
@@ -164,37 +230,80 @@ class GreenscreenApp:
         self.canvas.bind("<Button-3>", self.finish_polygon)
         self.canvas.bind("<Return>", self.finish_polygon)
         self.canvas.bind("<Escape>", self.cancel_region)
+        self.canvas.bind("<MouseWheel>", self.zoom_with_wheel)
+        self.canvas.bind("<Button-4>", self.zoom_with_wheel)
+        self.canvas.bind("<Button-5>", self.zoom_with_wheel)
         ttk.Label(center, textvariable=self.instructions, wraplength=460, justify="left").pack(anchor="w", pady=(8, 0))
 
         right = ttk.Frame(frame, padding=(10, 0, 0, 0))
         right.grid(row=0, column=2, sticky="nsew")
-        key = ttk.LabelFrame(right, text="Nastavení fotografie", padding=8)
-        key.pack(fill="x", pady=(0, 8))
-        ttk.Checkbutton(key, text="Odstranit zelenou", variable=self.controls["green_key"]).grid(
-            row=0, column=0, columnspan=2, sticky="w")
+        self.tabs = ttk.Notebook(right)
+        self.tabs.pack(fill="x")
+        key = ttk.Frame(self.tabs, padding=8)
+        masks = ttk.Frame(self.tabs, padding=8)
+        back = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(key, text="Klíčování")
+        self.tabs.add(masks, text="Masky")
+        self.tabs.add(back, text="Pozadí")
+        light = ttk.Frame(self.tabs, padding=8)
+        self.tabs.add(light, text="Barvy")
+        self.back_tab = back
+        self.tabs.bind("<<NotebookTabChanged>>", self.cancel_region)
+        ttk.Label(key, text="Odstranění zelené").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(key, values=("Automaticky", "Zapnuto", "Vypnuto"), state="readonly", width=12,
+                     textvariable=self.controls["green_key"]).grid(row=0, column=1, padx=(8, 0), sticky="e")
+        ttk.Checkbutton(key, text="Citlivější klíčování ve stínu", variable=self.controls["dark_green"]).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(4, 6))
         values = [("soft_green", "Měkký práh", 0, 254, 1), ("strong_green", "Silný práh", 1, 255, 1),
                   ("spill", "Potlačení odlesku (%)", 0, 100, 5), ("clear_top", "Smazat shora (%)", 0, 100, 0.5)]
-        for row, (name, label, minimum, maximum, increment) in enumerate(values, start=1):
+        for row, (name, label, minimum, maximum, increment) in enumerate(values, start=2):
             ttk.Label(key, text=label).grid(row=row, column=0, sticky="w", pady=2)
             ttk.Spinbox(key, from_=minimum, to=maximum, increment=increment, width=5,
-                        textvariable=self.controls[name]).grid(row=row, column=1, padx=(8, 0))
+                        textvariable=self.controls[name]).grid(row=row, column=1, padx=(8, 0), sticky="e")
         ttk.Button(key, text="Použít nastavení u všech", command=self.apply_all).grid(
-            row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+            row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
-        masks = ttk.LabelFrame(right, text="Oblasti k odstranění", padding=8)
-        masks.pack(fill="x", pady=(0, 8))
-        for label, value in (("Mnohoúhelník", "polygon"), ("Obdélník", "rectangle")):
+        for label, value in (("Mnohoúhelník", "polygon"), ("Obdélník", "rectangle"),
+                             ("Ořez nad hranou", "above"), ("Ořez pod hranou", "below")):
             ttk.Radiobutton(masks, text=label, value=value, variable=self.tool,
                             command=self.cancel_region).pack(anchor="w")
-        ttk.Button(masks, text="Uzavřít mnohoúhelník", command=self.finish_polygon).pack(fill="x", pady=(4, 2))
+        ttk.Separator(masks).pack(fill="x", pady=6)
+        for label, action in (("Odstranit oblast", "erase"), ("Chránit před klíčováním", "protect"),
+                              ("Ponechat pouze výběr", "keep")):
+            ttk.Radiobutton(masks, text=label, value=action, variable=self.mask_action,
+                            command=self.cancel_region).pack(anchor="w")
+        options = ttk.Frame(masks)
+        options.pack(fill="x", pady=4)
+        ttk.Label(options, text="Síla ochrany (%)").grid(row=0, column=0, sticky="w")
+        ttk.Spinbox(options, from_=1, to=100, increment=5, width=5,
+                    textvariable=self.protect_strength).grid(row=0, column=1, padx=5)
+        ttk.Label(options, text="Změkčení hrany (%)").grid(row=1, column=0, sticky="w")
+        ttk.Spinbox(options, from_=0, to=10, increment=0.1, width=5,
+                    textvariable=self.feather).grid(row=1, column=1, padx=5)
+        ttk.Button(masks, text="Dokončit výběr", command=self.finish_polygon).pack(fill="x", pady=(4, 2))
+        ttk.Button(masks, text="Doladit poslední oblast", command=self.update_last_region).pack(fill="x", pady=2)
         ttk.Button(masks, text="Vzít zpět poslední oblast", command=self.undo_region).pack(fill="x", pady=2)
 
-        back = ttk.LabelFrame(right, text="Výstupní pozadí", padding=8)
-        back.pack(fill="x", pady=(0, 8))
         ttk.Label(back, textvariable=self.background_label, wraplength=175).pack(anchor="w", pady=(0, 4))
         ttk.Button(back, text="Průhledné", command=self.transparent).pack(fill="x", pady=2)
         ttk.Button(back, text="Vybrat barvu…", command=self.choose_color).pack(fill="x", pady=2)
         ttk.Button(back, text="Vybrat obrázek…", command=self.choose_background).pack(fill="x", pady=2)
+        placement = ttk.Frame(back)
+        placement.pack(fill="x", pady=(8, 4))
+        ttk.Label(placement, text="Přiblížení (%)").pack(side="left")
+        self.zoom_box = ttk.Spinbox(placement, from_=100, to=400, increment=10, width=5, textvariable=self.zoom)
+        self.zoom_box.pack(side="right")
+        ttk.Button(back, text="Zarovnat na střed", command=self.center_background).pack(fill="x", pady=2)
+        ttk.Button(back, text="Použít vrstvy u všech", command=self.background_all).pack(fill="x", pady=2)
+        ttk.Separator(back).pack(fill="x", pady=6)
+        ttk.Label(back, textvariable=self.overlay_label, wraplength=180).pack(anchor="w", pady=(0, 4))
+        ttk.Button(back, text="Přidat vrstvu před fotku…", command=self.choose_overlay).pack(fill="x", pady=2)
+        ttk.Button(back, text="Odebrat přední vrstvu", command=self.clear_overlay).pack(fill="x", pady=2)
+
+        for row, (label, name) in enumerate((("Jas popředí (%)", "brightness"), ("Teplota barev", "warmth"))):
+            ttk.Label(light, text=label).grid(row=row, column=0, sticky="w", pady=2)
+            ttk.Spinbox(light, from_=-50, to=100 if name == "brightness" else 50, increment=5, width=5,
+                        textvariable=self.controls[name]).grid(row=row, column=1, padx=(8, 0))
 
         footer = ttk.Frame(frame)
         footer.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 0))
@@ -252,6 +361,7 @@ class GreenscreenApp:
         selected = self.listbox.curselection()
         self.current = self.photos[selected[0]] if selected else None
         self.source = None
+        self.preview_size = None
         self.bounds = None
         self.cancel_region()
         if self.current:
@@ -261,8 +371,10 @@ class GreenscreenApp:
             self.loading_controls = False
             try:
                 self.source = load_photo(self.current.path)
+                self.default_green_key = Settings().resolved(self.source).green_key
             except IMAGE_ERROR as error:
                 messagebox.showerror("Fotografii nelze načíst", str(error), parent=self.root)
+        self.sync_background()
         self.update_buttons()
         self.schedule_preview()
 
@@ -279,8 +391,9 @@ class GreenscreenApp:
             self.instructions.set("Zadejte číselné hodnoty nastavení.")
             return False
         if (not 0 <= settings.soft_green < settings.strong_green <= 255
-                or not 0 <= settings.spill <= 100 or not 0 <= settings.clear_top <= 100):
-            self.instructions.set("Měkký práh musí být nižší než silný. Procenta musí být mezi 0 a 100.")
+                or not 0 <= settings.spill <= 100 or not 0 <= settings.clear_top <= 100
+                or not -50 <= settings.brightness <= 100 or not -50 <= settings.warmth <= 50):
+            self.instructions.set("Zkontrolujte rozsah hodnot. Měkký práh musí být nižší než silný.")
             return False
         self.current.settings = settings
         self.update_instructions()
@@ -297,10 +410,16 @@ class GreenscreenApp:
         if not self.current:
             self.instructions.set("Přidejte fotografie nebo celou složku.")
             return
-        if self.tool.get() == "polygon":
+        if self.tabs.select() == str(self.back_tab):
+            self.instructions.set("Pozadí posunete tažením v náhledu a přiblížíte kolečkem myši.")
+            return
+        tool = self.tool.get()
+        if tool == "polygon":
             hint = "Klikáním vyznačte vrcholy. Oblast dokončete pravým tlačítkem nebo klávesou Enter."
-        else:
+        elif tool == "rectangle":
             hint = "Tažením myší označte obdélník."
+        else:
+            hint = "Naklikejte hranu po viditelném úseku. Potvrďte klávesou Enter nebo pravým tlačítkem."
         self.instructions.set(f"{len(self.current.regions)} vybraných oblastí. {hint}")
 
     def schedule_preview(self, _event=None):
@@ -317,16 +436,21 @@ class GreenscreenApp:
             text = "Náhled fotografie" if not self.current else "Fotografii nelze načíst"
             self.canvas.create_text(width / 2, height / 2, fill="#e5e9ed", text=text)
             return
-        preview = ImageOps.contain(self.source, (max(1, width - 12), max(1, height - 12)),
-                                  method=Image.Resampling.LANCZOS)
+        size = (max(1, width - 12), max(1, height - 12))
+        if size != self.preview_size:
+            self.preview_source = ImageOps.contain(self.source, size, method=Image.Resampling.LANCZOS)
+            self.preview_size = size
+            self.preview_state = None
+        preview = self.preview_source
         if not self.original.get():
-            preview = self.current.settings.render(preview, self.current.regions)
-            if self.background is not None:
-                background = self.background
-                if isinstance(background, Image.Image):
-                    background = ImageOps.contain(background, (preview.width * 2, preview.height * 2),
-                                                  method=Image.Resampling.LANCZOS)
-                preview = composite(preview, background)
+            state = (self.current.settings, tuple(self.current.regions))
+            if state != self.preview_state:
+                settings = self.current.settings
+                if settings.green_key == "Automaticky":
+                    settings = replace(settings, green_key=self.default_green_key)
+                self.preview_edit = settings.render(preview, self.current.regions)
+                self.preview_state = state
+            preview = self.current.background.render(self.preview_edit)
         if preview.mode == "RGBA":
             preview = composite(preview, checkerboard(preview.size))
         self.preview_image = ImageTk.PhotoImage(preview)
@@ -335,8 +459,12 @@ class GreenscreenApp:
         self.canvas.create_image(left, top, image=self.preview_image, anchor="nw")
         if self.outlines.get():
             for region in self.current.regions:
-                self.outline((*region, region[0]), "#ffd044")
-        self.outline(self.points, "#5cdfff")
+                color = "#84eea4" if region.protect else "#ffd044"
+                if region.keep:
+                    color = "#f39dff"
+                self.outline((*region.points, region.points[0]), color)
+        points = sorted(self.points) if self.tool.get() in {"above", "below"} else self.points
+        self.outline(points, "#5cdfff")
 
     def point(self, event, clamp=False):
         if self.bounds is None:
@@ -365,6 +493,9 @@ class GreenscreenApp:
         if point is None:
             return
         self.canvas.focus_set()
+        if self.tabs.select() == str(self.back_tab):
+            self.start_background_drag(event)
+            return
         if self.tool.get() == "rectangle":
             self.drag_start = point
         else:
@@ -373,6 +504,9 @@ class GreenscreenApp:
                 self.schedule_preview()
 
     def drag_region(self, event):
+        if self.background_drag is not None:
+            self.move_background(event)
+            return
         point = self.point(event, clamp=True)
         if self.drag_start is not None and point is not None:
             if self.region_outline is not None:
@@ -381,25 +515,68 @@ class GreenscreenApp:
             self.region_outline = self.outline((*region, region[0]), "#5cdfff")
 
     def end_drag(self, event):
+        if self.background_drag is not None:
+            self.move_background(event)
+            self.background_drag = None
+            return
         start = self.drag_start
         if start is None:
             return
+        self.drag_start = None
         end = self.point(event, clamp=True)
         if end is not None and abs(start[0] - end[0]) > 0.002 and abs(start[1] - end[1]) > 0.002:
-            self.current.regions.append(rectangle(start, end))
-        self.cancel_region()
+            self.add_region(rectangle(start, end))
+        else:
+            self.cancel_region()
 
     def finish_polygon(self, _event=None):
-        if self.current and len(self.points) >= 3:
-            self.current.regions.append(tuple(self.points))
+        if not self.current or not self.points:
+            return
+        tool = self.tool.get()
+        if tool in {"above", "below"}:
+            points = sorted(dict(self.points).items())
+            if len(points) >= 2:
+                edge = 0 if tool == "above" else 1
+                self.add_region((*points, (points[-1][0], edge), (points[0][0], edge)), allow_protect=False)
+            else:
+                self.instructions.set("Hrana potřebuje dva body s různou vodorovnou polohou.")
+        elif len(set(self.points)) >= 3:
+            self.add_region(tuple(self.points))
+        else:
+            self.instructions.set("Mnohoúhelník potřebuje alespoň tři různé vrcholy.")
+
+    def region_options(self, protect):
+        try:
+            feather = self.feather.get()
+            strength = self.protect_strength.get() if protect else 100
+            if 0 <= feather <= 10 and 1 <= strength <= 100:
+                return {"feather": feather, "strength": strength}
+        except (tk.TclError, ValueError):
+            pass
+        self.instructions.set("Změkčení musí být 0–10 % a síla ochrany 1–100 %.")
+        return None
+
+    def add_region(self, points, allow_protect=True):
+        action = self.mask_action.get() if allow_protect else "erase"
+        protect = action == "protect"
+        options = self.region_options(protect)
+        if options is not None:
+            self.current.regions.append(Region(points, protect=protect, keep=action == "keep", **options))
             self.cancel_region()
-        elif self.points:
-            self.instructions.set("Mnohoúhelník potřebuje alespoň tři vrcholy.")
+
+    def update_last_region(self):
+        if self.current and self.current.regions:
+            region = self.current.regions[-1]
+            options = self.region_options(region.protect)
+            if options is not None:
+                self.current.regions[-1] = replace(region, **options)
+                self.schedule_preview()
 
     def cancel_region(self, _event=None):
         self.points.clear()
         self.drag_start = None
         self.region_outline = None
+        self.background_drag = None
         self.update_instructions()
         self.schedule_preview()
 
@@ -409,44 +586,122 @@ class GreenscreenApp:
         self.cancel_region()
 
     def transparent(self):
-        self.background = None
-        self.background_label.set("Průhledné")
-        self.schedule_preview()
+        if self.current:
+            self.set_background(content=None, label="Průhledné")
 
     def choose_color(self):
+        if not self.current:
+            return
         rgb, label = colorchooser.askcolor(parent=self.root, title="Barva pozadí")
         if rgb is not None:
-            self.background = tuple(round(channel) for channel in rgb)
-            self.background_label.set(label)
-            self.schedule_preview()
+            self.set_background(content=tuple(round(channel) for channel in rgb), label=label)
 
     def choose_background(self):
-        name = filedialog.askopenfilename(parent=self.root, title="Obrázek pozadí", filetypes=FILE_TYPES)
-        if name:
+        self.choose_layer(overlay=False)
+
+    def choose_overlay(self):
+        self.choose_layer(overlay=True)
+
+    def choose_layer(self, overlay):
+        if not self.current:
+            return
+        title = "Průhledná vrstva před fotografii" if overlay else "Obrázek pozadí"
+        types = [("Průhledné PNG", "*.png")] if overlay else FILE_TYPES
+        name = filedialog.askopenfilename(parent=self.root, title=title, filetypes=types)
+        if not name:
+            return
+        path = Path(name)
+        try:
+            layer = load_photo(path)
+            if overlay and layer.getchannel("A").getextrema()[0] == 255:
+                raise ValueError("Vyberte PNG, které má průhledné části.")
+        except IMAGE_ERROR as error:
+            messagebox.showerror("Obrázek nelze načíst", str(error), parent=self.root)
+            return
+        self.original.set(False)
+        if overlay:
+            self.set_background(overlay=layer, overlay_label=path.name)
+        else:
+            self.set_background(content=layer.convert("RGB"), label=path.name, zoom=1, position=(0.5, 0.5))
+
+    def clear_overlay(self):
+        if self.current:
+            self.set_background(overlay=None, overlay_label="")
+
+    def center_background(self):
+        if self.current:
+            self.set_background(position=(0.5, 0.5))
+
+    def background_all(self):
+        if self.current:
+            for photo in self.photos:
+                photo.background = self.current.background
+            self.status.set(f"Vrstvy použity u {len(self.photos)} fotografií.")
+
+    def set_background(self, **changes):
+        self.current.background = replace(self.current.background, **changes)
+        self.sync_background()
+        self.schedule_preview()
+
+    def sync_background(self):
+        background = self.current.background if self.current else Background()
+        self.background_label.set(background.label)
+        self.overlay_label.set(background.overlay_label or "Přední vrstva: žádná")
+        self.zoom_box.configure(state="normal" if background.image is not None else "disabled")
+        self.loading_controls = True
+        self.zoom.set(round(background.zoom * 100, 2))
+        self.loading_controls = False
+
+    def zoom_changed(self, *_args):
+        if not self.loading_controls and self.current and self.current.background.image is not None:
             try:
-                self.background = load_photo(Path(name)).convert("RGB")
-            except IMAGE_ERROR as error:
-                messagebox.showerror("Pozadí nelze načíst", str(error), parent=self.root)
+                value = self.zoom.get()
+            except tk.TclError:
                 return
-            self.background_label.set(Path(name).name)
-            self.schedule_preview()
+            if 100 <= value <= 400:
+                self.current.background = replace(self.current.background, zoom=value / 100)
+                self.schedule_preview()
+
+    def zoom_with_wheel(self, event):
+        if (self.current and self.current.background.image is not None and not self.original.get()
+                and self.tabs.select() == str(self.back_tab) and self.point(event) is not None):
+            up = event.num == 4 or event.delta > 0
+            zoom = self.current.background.zoom + (0.1 if up else -0.1)
+            self.set_background(zoom=round(max(1, min(4, zoom)), 2))
+            return "break"
+
+    def start_background_drag(self, event):
+        background = self.current.background
+        if background.image is not None and not self.original.get():
+            size = self.bounds[2:]
+            extent = background_extent(size, background.image.size, background.zoom)
+            overflow = tuple(max(0, fitted - shown) for fitted, shown in zip(extent, size))
+            self.background_drag = ((event.x, event.y), background.position, overflow)
+
+    def move_background(self, event):
+        origin, position, overflow = self.background_drag
+        offsets = (event.x - origin[0], event.y - origin[1])
+        position = tuple(max(0, min(1, start - move / extra)) if extra > 0.5 else start
+                         for start, move, extra in zip(position, offsets, overflow))
+        self.current.background = replace(self.current.background, position=position)
+        self.schedule_preview()
 
     def export(self, current_only):
         if not self.settings_changed():
             messagebox.showwarning("Nastavení fotografie", self.instructions.get(), parent=self.root)
             return
         if self.points:
-            messagebox.showwarning("Rozpracovaný výběr", "Dokončete nebo zrušte otevřený mnohoúhelník.", parent=self.root)
+            messagebox.showwarning("Rozpracovaný výběr", "Dokončete nebo zrušte otevřený výběr.", parent=self.root)
             return
         folder = filedialog.askdirectory(parent=self.root, title="Složka pro výsledná PNG", mustexist=True)
         if not folder:
             return
         photos = [self.current] if current_only else self.photos
-        snapshots = [Photo(photo.path, photo.settings, list(photo.regions)) for photo in photos]
+        snapshots = [replace(photo, regions=list(photo.regions)) for photo in photos]
         self.exporting = True
         self.update_buttons()
         self.progress.configure(maximum=len(snapshots), value=0)
-        Thread(target=export_batch, args=(snapshots, Path(folder), self.background, self.events), daemon=True).start()
+        Thread(target=export_batch, args=(snapshots, Path(folder), self.events), daemon=True).start()
         self.root.after(100, self.poll_export)
 
     def poll_export(self):
@@ -479,6 +734,7 @@ def self_test(app):
     app.root.update()
     image = Image.new("RGBA", (80, 80), (12, 180, 83, 255))
     ImageDraw.Draw(image).rectangle((20, 20, 60, 60), fill=(220, 120, 100, 255))
+    image.paste((12, 24, 12, 255), (48, 48, 60, 60))
     with TemporaryDirectory() as directory:
         folder = Path(directory)
         first, second = folder / "Záběr A.png", folder / "Záběr B.png"
@@ -509,7 +765,7 @@ def self_test(app):
         app.apply_all()
         assert all(photo.settings.spill == 50 for photo in app.photos)
 
-        export_batch(app.photos, folder, None, app.events)
+        export_batch(app.photos, folder, app.events)
         assert app.events.get_nowait()[0] == "progress"
         assert app.events.get_nowait()[0] == "progress"
         assert app.events.get_nowait() == ("done", 2, [])
@@ -518,9 +774,42 @@ def self_test(app):
             assert a.getpixel((24, 24))[3] == 255
             assert a.getpixel((40, 40))[3] == 0 and b.getpixel((40, 40))[3] == 255
             assert b.getpixel((22, 24))[3] == 0
-        export_batch(app.photos, folder, (255, 255, 255), app.events)
-        with Image.open(folder / "Záběr A-bez-pozadi-2.png") as background:
-            assert background.getpixel((40, 40)) == (255, 255, 255)
+        app.tool.set("above")
+        app.feather.set(5)
+        app.start_region(event(0.45, 0.4))
+        app.start_region(event(0.65, 0.45))
+        app.finish_polygon()
+        edge = app.current.regions[-1]
+        adjusted = app.current.settings.render(image, [edge])
+        assert adjusted.getpixel((42, 25))[3] == 0
+        assert 0 < adjusted.getpixel((42, 35))[3] < 255
+        assert adjusted.getpixel((30, 29))[3] == 255
+
+        protect = Region(rectangle((0.59, 0.59), (0.75, 0.75)), protect=True)
+        keep = Region(rectangle((0.45, 0.45), (0.76, 0.76)), keep=True)
+        shadow = Settings(dark_green=True)
+        assert shadow.render(image, ()).getpixel((50, 50))[3] == 0
+        assert shadow.render(image, (keep, protect)).getpixel((50, 50)) == image.getpixel((50, 50))
+        assert shadow.render(image, (keep, protect)).getpixel((24, 24))[3] == 0
+        previously_keyed = image.copy()
+        previously_keyed.putpixel((0, 0), (0, 0, 0, 0))
+        assert shadow.render(previously_keyed, ()).getpixel((50, 50))[3] == 255
+
+        backdrop = Image.new("RGB", (160, 80), (255, 255, 255))
+        overlay = Image.new("RGBA", (160, 80))
+        ImageDraw.Draw(overlay).rectangle((0, 40, 159, 79), fill=(0, 0, 255, 128))
+        app.set_background(content=backdrop, overlay=overlay)
+        app.tabs.select(app.back_tab)
+        app.zoom.set(180)
+        app.start_region(event(0.5, 0.5))
+        app.end_drag(event(0.4, 0.5))
+        assert app.current.background.position[0] > 0.5
+        assert app.current.background.zoom == 1.8
+        export_batch(app.photos, folder, app.events)
+        with Image.open(folder / "Záběr A-bez-pozadi-2.png") as a, Image.open(folder / "Záběr B-bez-pozadi-2.png") as b:
+            assert a.mode == "RGBA"
+            assert b.getpixel((0, 0)) == (255, 255, 255)
+            assert b.getpixel((0, 79)) == (127, 127, 255)
         assert ImageTk.PhotoImage(image, master=app.root).width() == 80
 
 
