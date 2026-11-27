@@ -58,14 +58,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Greenscreen-Windows-x64
-      - name: Publish Windows 1.1.0
+      - name: Publish Windows 1.1.1
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view v1.1.0 --repo "$GH_REPO" >/dev/null 2>&1; then
+          if gh release view v1.1.1 --repo "$GH_REPO" >/dev/null 2>&1; then
             exit 0
           fi
-          gh release create v1.1.0 'Greenscreen.exe#Greenscreen.exe (Windows x64)' \
-            --repo "$GH_REPO" --target "$GITHUB_SHA" --title 'Greenscreen 1.1.0 pro Windows' \
-            --notes 'Měkký ořez deky, ochrana zelených rekvizit, citlivější klíčování stínů, samostatné pozadí pro každý snímek a průhledná vrstva před popředím.'
+          gh release create v1.1.1 'Greenscreen.exe#Greenscreen.exe (Windows x64)' \
+            --repo "$GH_REPO" --target "$GITHUB_SHA" --title 'Greenscreen 1.1.1 pro Windows' \
+            --notes 'Výběry se přichytávají k hranám a rohům fotografie. Body lze vyznačit i v tmavém okraji náhledu. Shift umožňuje přesné umístění uvnitř fotky.'

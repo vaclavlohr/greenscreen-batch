@@ -4,7 +4,7 @@ Skript zpracuje jednu fotografii nebo celou složku lokálně. Podporuje JPEG, P
 
 ## Aplikace pro Windows
 
-Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/v1.1.0/Greenscreen.exe) a spusťte ji dvojklikem. Python ani připojení k internetu nejsou pro práci s fotografiemi potřeba. Program je bez digitálního podpisu.
+Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/v1.1.1/Greenscreen.exe) a spusťte ji dvojklikem. Python ani připojení k internetu nejsou pro práci s fotografiemi potřeba. Program je bez digitálního podpisu.
 
 1. Přidejte jednotlivé fotografie nebo celou složku. Každá fotografie má vlastní nastavení a výběry.
 2. V **Maskách** odstraňte zbytky místnosti. **Mnohoúhelník** dokončete pravým tlačítkem nebo klávesou Enter. **Obdélník** vyznačte tažením myši. Klávesa Esc zruší rozpracovaný výběr.
@@ -12,6 +12,8 @@ Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclav
 4. V **Barvách** můžete přizpůsobit jas a teplotu barev popředí. Přepínačem **Originál** porovnáte výsledek se vstupem. Pak použijte **Exportovat tuto fotku** nebo **Exportovat vše**.
 
 Aplikace exportuje PNG v plném rozlišení. K názvu přidá `-bez-pozadi` a při opakovaném exportu i číselnou příponu. Výběry a vrstvy jsou dostupné po dobu otevření aplikace.
+
+U okraje stačí kliknout těsně uvnitř fotky nebo do tmavého prostoru kolem ní. Bod se přichytí k nejbližšímu okraji, případně k rohu. Žlutý bod před kliknutím ukáže jeho polohu. Pokud potřebujete bod pár pixelů uvnitř fotky, podržte při kliknutí Shift.
 
 ### Deka, rekvizity a přední vrstva
 

@@ -18,6 +18,8 @@ from greenscreen import FORMATS, apply_regions, background_extent, composite, fi
 IMAGE_ERROR = (OSError, ValueError, ImageCms.PyCMSError, Image.DecompressionBombError)
 FILE_TYPES = [("Fotografie", " ".join(f"*{extension}" for extension in sorted(FORMATS))),
               ("Všechny soubory", "*")]
+SHIFT_MASK = 0x0001
+PREVIEW_MARGIN = 18
 
 
 @dataclass(frozen=True)
@@ -224,6 +226,10 @@ class GreenscreenApp:
         self.canvas = tk.Canvas(center, background="#252b32", highlightthickness=0, takefocus=True)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.schedule_preview)
+        self.canvas.bind("<Motion>", self.show_edge_point)
+        self.canvas.bind("<Leave>", self.hide_edge_point)
+        self.canvas.bind("<KeyPress-Shift_L>", self.hide_edge_point)
+        self.canvas.bind("<KeyPress-Shift_R>", self.hide_edge_point)
         self.canvas.bind("<ButtonPress-1>", self.start_region)
         self.canvas.bind("<B1-Motion>", self.drag_region)
         self.canvas.bind("<ButtonRelease-1>", self.end_drag)
@@ -415,11 +421,11 @@ class GreenscreenApp:
             return
         tool = self.tool.get()
         if tool == "polygon":
-            hint = "Klikáním vyznačte vrcholy. Oblast dokončete pravým tlačítkem nebo klávesou Enter."
+            hint = "Klikáním vyznačte vrcholy. K okraji stačí kliknout poblíž nebo mimo fotku. Dokončete klávesou Enter nebo pravým tlačítkem."
         elif tool == "rectangle":
-            hint = "Tažením myší označte obdélník."
+            hint = "Tažením myší označte obdélník. Začít i skončit můžete mimo fotku."
         else:
-            hint = "Naklikejte hranu po viditelném úseku. Potvrďte klávesou Enter nebo pravým tlačítkem."
+            hint = "Naklikejte hranu po viditelném úseku. K okraji stačí kliknout poblíž nebo mimo fotku. Potvrďte klávesou Enter nebo pravým tlačítkem."
         self.instructions.set(f"{len(self.current.regions)} vybraných oblastí. {hint}")
 
     def schedule_preview(self, _event=None):
@@ -436,7 +442,7 @@ class GreenscreenApp:
             text = "Náhled fotografie" if not self.current else "Fotografii nelze načíst"
             self.canvas.create_text(width / 2, height / 2, fill="#e5e9ed", text=text)
             return
-        size = (max(1, width - 12), max(1, height - 12))
+        size = (max(1, width - 2 * PREVIEW_MARGIN), max(1, height - 2 * PREVIEW_MARGIN))
         if size != self.preview_size:
             self.preview_source = ImageOps.contain(self.source, size, method=Image.Resampling.LANCZOS)
             self.preview_size = size
@@ -465,35 +471,62 @@ class GreenscreenApp:
                 self.outline((*region.points, region.points[0]), color)
         points = sorted(self.points) if self.tool.get() in {"above", "below"} else self.points
         self.outline(points, "#5cdfff")
+        for point in points:
+            self.mark_point(point, "#5cdfff")
 
-    def point(self, event, clamp=False):
+    def point(self, event, for_mask=False):
         if self.bounds is None:
             return None
         left, top, width, height = self.bounds
-        x = (event.x - left) / max(1, width - 1)
-        y = (event.y - top) / max(1, height - 1)
-        if clamp:
-            return max(0, min(x, 1)), max(0, min(y, 1))
+        span_x, span_y = max(1, width - 1), max(1, height - 1)
+        x = (event.x - left) / span_x
+        y = (event.y - top) / span_y
+        if for_mask:
+            distance = 0 if getattr(event, "state", 0) & SHIFT_MASK else self.canvas.winfo_fpixels("8p")
+            return self.snap_axis(x, min(0.15, distance / span_x)), self.snap_axis(y, min(0.15, distance / span_y))
         if 0 <= x <= 1 and 0 <= y <= 1:
             return x, y
         return None
 
+    @staticmethod
+    def snap_axis(value, threshold):
+        if value <= threshold:
+            return 0.0
+        if value >= 1 - threshold:
+            return 1.0
+        return value
+
+    def hide_edge_point(self, _event):
+        self.canvas.delete("edge-point")
+
+    def show_edge_point(self, event):
+        self.hide_edge_point(event)
+        if self.tabs.select() == str(self.back_tab):
+            return
+        point = self.point(event, for_mask=True)
+        if point is not None and (0 in point or 1 in point):
+            self.mark_point(point, "#f6e08d", tags=("edge-point",))
+
+    def mark_point(self, point, color, tags=()):
+        left, top, width, height = self.bounds
+        x = left + point[0] * (width - 1)
+        y = top + point[1] * (height - 1)
+        return self.canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=color, outline="#252b32", tags=tags)
+
     def outline(self, points, color):
-        if not points:
+        if len(points) < 2:
             return None
         left, top, width, height = self.bounds
         coords = [(left + x * (width - 1), top + y * (height - 1)) for x, y in points]
-        if len(coords) == 1:
-            x, y = coords[0]
-            return self.canvas.create_oval(x - 3, y - 3, x + 3, y + 3, fill=color, outline="#252b32")
         return self.canvas.create_line(*[coordinate for point in coords for coordinate in point], fill=color, width=2)
 
     def start_region(self, event):
-        point = self.point(event)
+        background = self.tabs.select() == str(self.back_tab)
+        point = self.point(event, for_mask=not background)
         if point is None:
             return
         self.canvas.focus_set()
-        if self.tabs.select() == str(self.back_tab):
+        if background:
             self.start_background_drag(event)
             return
         if self.tool.get() == "rectangle":
@@ -507,7 +540,7 @@ class GreenscreenApp:
         if self.background_drag is not None:
             self.move_background(event)
             return
-        point = self.point(event, clamp=True)
+        point = self.point(event, for_mask=True)
         if self.drag_start is not None and point is not None:
             if self.region_outline is not None:
                 self.canvas.delete(self.region_outline)
@@ -523,7 +556,7 @@ class GreenscreenApp:
         if start is None:
             return
         self.drag_start = None
-        end = self.point(event, clamp=True)
+        end = self.point(event, for_mask=True)
         if end is not None and abs(start[0] - end[0]) > 0.002 and abs(start[1] - end[1]) > 0.002:
             self.add_region(rectangle(start, end))
         else:
@@ -746,6 +779,28 @@ def self_test(app):
         def event(x, y):
             left, top, width, height = app.bounds
             return SimpleNamespace(x=round(left + x * (width - 1)), y=round(top + y * (height - 1)))
+
+        left, top, width, height = app.bounds
+        near = SimpleNamespace(x=left + 3, y=top + height // 2, state=0)
+        app.show_edge_point(near)
+        assert app.canvas.find_withtag("edge-point")
+        assert app.point(near, for_mask=True)[0] == 0
+        near.state = SHIFT_MASK
+        assert app.point(near, for_mask=True)[0] == 3 / (width - 1)
+        upper_left = SimpleNamespace(x=left - 8, y=top - 8)
+        upper_right = SimpleNamespace(x=left + width + 8, y=top - 8)
+        assert app.point(upper_left) is None
+        app.start_region(upper_left)
+        app.start_region(upper_right)
+        app.start_region(event(1, 0.4))
+        app.start_region(event(0, 0.4))
+        app.finish_polygon()
+        region = app.current.regions[-1]
+        assert region.points[:2] == ((0, 0), (1, 0))
+        result = Settings(green_key="Vypnuto").render(image, [region])
+        assert result.getpixel((0, 0))[3] == result.getpixel((79, 31))[3] == 0
+        assert result.getpixel((79, 40))[3] == 255
+        app.undo_region()
 
         app.tool.set("rectangle")
         app.start_region(event(0.4, 0.4))
