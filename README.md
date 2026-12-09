@@ -2,6 +2,20 @@
 
 Skript zpracuje jednu fotografii nebo celou složku lokálně. Podporuje JPEG, PNG, WebP, TIFF a BMP. Výstupem je PNG s průhledným pozadím v původním rozlišení po zohlednění orientace fotografie. Barevná maska ponechá běžné popředí, například koberec, a změkčí přechod na hranách.
 
+## Hromadné zmenšení fotek
+
+[Stáhnout Zmenseni-fotek.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/photo-resizer-v1.0.0/Zmenseni-fotek.exe). Samostatná aplikace funguje lokálně a spouští se dvojklikem. Pro spuštění ze zdrojového kódu použijte `python photo_resizer.py` s nainstalovaným Pillow.
+
+Přidejte více fotek nebo celou složku, zvolte předvolbu jako Full HD (1920 × 1080) nebo zadejte vlastní šířku a výšku. Klikněte na **Zmenšit a uložit…** a vyberte výstupní složku.
+
+| Přizpůsobení | Příklad pro fotku 4000 × 3000 a cíl 1920 × 1080 |
+| --- | --- |
+| Vejít se do rozměrů | Celá fotka 1440 × 1080. Menší snímky zůstanou v původní velikosti. |
+| Přesný rozměr s ořezem | Fotka 1920 × 1080 oříznutá ze středu. Pokud je potřeba, program snímek zvětší. |
+| Přesný rozměr s okraji | Celá fotka 1920 × 1080 s doplněnými okraji. Menší snímky zůstanou ve své velikosti uprostřed. |
+
+Výstup může být JPEG, PNG nebo WebP. Automatický režim uloží běžné fotky jako JPEG a snímky s průhledností jako PNG. Zmenšené kopie dostanou rozměry do názvu. Při shodě názvu se přidá pořadové číslo.
+
 ## Aplikace pro Windows
 
 Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/v1.1.1/Greenscreen.exe) a spusťte ji dvojklikem. Python ani připojení k internetu nejsou pro práci s fotografiemi potřeba. Program je bez digitálního podpisu.
