@@ -20,6 +20,7 @@ FILE_TYPES = [("Fotografie", " ".join(f"*{extension}" for extension in sorted(FO
               ("Všechny soubory", "*")]
 SHIFT_MASK = 0x0001
 PREVIEW_MARGIN = 18
+MAX_FEATHER = 25
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,9 @@ class GreenscreenApp:
         self.bounds = None
         self.preview_job = None
         self.loading_controls = False
+        self.loading_mask_controls = False
+        self.region_index = None
+        self.new_region_options = {"feather": 0.7, "strength": 100}
         self.points = []
         self.drag_start = None
         self.region_outline = None
@@ -173,7 +177,7 @@ class GreenscreenApp:
         self.tool = tk.StringVar(value="polygon")
         self.background_label = tk.StringVar(value="Průhledné")
         self.overlay_label = tk.StringVar()
-        self.feather = tk.DoubleVar(value=0.7)
+        self.feather = tk.DoubleVar(value=self.new_region_options["feather"])
         self.mask_action = tk.StringVar(value="erase")
         self.protect_strength = tk.IntVar(value=100)
         self.zoom = tk.DoubleVar(value=100)
@@ -192,6 +196,8 @@ class GreenscreenApp:
         for variable in self.controls.values():
             variable.trace_add("write", self.settings_changed)
         self.zoom.trace_add("write", self.zoom_changed)
+        self.feather.trace_add("write", self.mask_options_changed)
+        self.protect_strength.trace_add("write", self.mask_options_changed)
         self.select_photo()
 
     def build(self):
@@ -280,14 +286,19 @@ class GreenscreenApp:
                             command=self.cancel_region).pack(anchor="w")
         options = ttk.Frame(masks)
         options.pack(fill="x", pady=4)
-        ttk.Label(options, text="Síla ochrany (%)").grid(row=0, column=0, sticky="w")
+        ttk.Label(options, text="Oblast").grid(row=0, column=0, sticky="w")
+        self.region_picker = ttk.Combobox(options, state="readonly", width=17)
+        self.region_picker.grid(row=0, column=1, columnspan=2, sticky="ew", pady=(0, 5))
+        self.region_picker.bind("<<ComboboxSelected>>", lambda _event: self.select_region(self.region_picker.current()))
+        ttk.Label(options, text="Síla ochrany (%)").grid(row=1, column=0, sticky="w")
         ttk.Spinbox(options, from_=1, to=100, increment=5, width=5,
-                    textvariable=self.protect_strength).grid(row=0, column=1, padx=5)
-        ttk.Label(options, text="Změkčení hrany (%)").grid(row=1, column=0, sticky="w")
-        ttk.Spinbox(options, from_=0, to=10, increment=0.1, width=5,
-                    textvariable=self.feather).grid(row=1, column=1, padx=5)
+                    textvariable=self.protect_strength).grid(row=1, column=2, padx=(5, 0), sticky="e")
+        ttk.Label(options, text="Prolnutí (%)").grid(row=2, column=0, sticky="w")
+        self.feather_scale = ttk.Scale(options, from_=0, to=MAX_FEATHER, command=self.set_feather)
+        self.feather_scale.grid(row=2, column=1, sticky="ew", padx=(6, 0))
+        ttk.Spinbox(options, from_=0, to=MAX_FEATHER, increment=0.1, width=5,
+                    textvariable=self.feather).grid(row=2, column=2, padx=(5, 0), sticky="e")
         ttk.Button(masks, text="Dokončit výběr", command=self.finish_polygon).pack(fill="x", pady=(4, 2))
-        ttk.Button(masks, text="Doladit poslední oblast", command=self.update_last_region).pack(fill="x", pady=2)
         ttk.Button(masks, text="Vzít zpět poslední oblast", command=self.undo_region).pack(fill="x", pady=2)
 
         ttk.Label(back, textvariable=self.background_label, wraplength=175).pack(anchor="w", pady=(0, 4))
@@ -370,6 +381,7 @@ class GreenscreenApp:
         self.preview_size = None
         self.bounds = None
         self.cancel_region()
+        self.refresh_region_picker()
         if self.current:
             self.loading_controls = True
             for name, variable in self.controls.items():
@@ -464,11 +476,11 @@ class GreenscreenApp:
         self.bounds = (left, top, preview.width, preview.height)
         self.canvas.create_image(left, top, image=self.preview_image, anchor="nw")
         if self.outlines.get():
-            for region in self.current.regions:
+            for index, region in enumerate(self.current.regions):
                 color = "#84eea4" if region.protect else "#ffd044"
                 if region.keep:
                     color = "#f39dff"
-                self.outline((*region.points, region.points[0]), color)
+                self.outline((*region.points, region.points[0]), color, selected=index == self.region_index)
         points = sorted(self.points) if self.tool.get() in {"above", "below"} else self.points
         self.outline(points, "#5cdfff")
         for point in points:
@@ -513,12 +525,13 @@ class GreenscreenApp:
         y = top + point[1] * (height - 1)
         return self.canvas.create_oval(x - 4, y - 4, x + 4, y + 4, fill=color, outline="#252b32", tags=tags)
 
-    def outline(self, points, color):
+    def outline(self, points, color, selected=False):
         if len(points) < 2:
             return None
         left, top, width, height = self.bounds
         coords = [(left + x * (width - 1), top + y * (height - 1)) for x, y in points]
-        return self.canvas.create_line(*[coordinate for point in coords for coordinate in point], fill=color, width=2)
+        return self.canvas.create_line(*[coordinate for point in coords for coordinate in point],
+                                       fill=color, width=2, dash=(5, 3) if selected else ())
 
     def start_region(self, event):
         background = self.tabs.select() == str(self.back_tab)
@@ -529,6 +542,8 @@ class GreenscreenApp:
         if background:
             self.start_background_drag(event)
             return
+        if self.region_index is not None:
+            self.select_region(0)
         if self.tool.get() == "rectangle":
             self.drag_start = point
         else:
@@ -578,15 +593,16 @@ class GreenscreenApp:
         else:
             self.instructions.set("Mnohoúhelník potřebuje alespoň tři různé vrcholy.")
 
-    def region_options(self, protect):
+    def region_options(self, protect, report_error=True):
         try:
             feather = self.feather.get()
             strength = self.protect_strength.get() if protect else 100
-            if 0 <= feather <= 10 and 1 <= strength <= 100:
+            if 0 <= feather <= MAX_FEATHER and 1 <= strength <= 100:
                 return {"feather": feather, "strength": strength}
         except (tk.TclError, ValueError):
             pass
-        self.instructions.set("Změkčení musí být 0–10 % a síla ochrany 1–100 %.")
+        if report_error:
+            self.instructions.set(f"Prolnutí musí být 0–{MAX_FEATHER} % a síla ochrany 1–100 %.")
         return None
 
     def add_region(self, points, allow_protect=True):
@@ -596,13 +612,57 @@ class GreenscreenApp:
         if options is not None:
             self.current.regions.append(Region(points, protect=protect, keep=action == "keep", **options))
             self.cancel_region()
+            self.refresh_region_picker()
 
-    def update_last_region(self):
-        if self.current and self.current.regions:
-            region = self.current.regions[-1]
-            options = self.region_options(region.protect)
-            if options is not None:
-                self.current.regions[-1] = replace(region, **options)
+    def refresh_region_picker(self):
+        regions = self.current.regions if self.current else []
+        names = ["Nová oblast"]
+        for index, region in enumerate(regions, start=1):
+            action = "Ochrana" if region.protect else "Ponechání" if region.keep else "Odstranění"
+            names.append(f"{index}. {action}")
+        self.region_picker.configure(values=names)
+        self.select_region(len(regions))
+
+    def select_region(self, choice):
+        self.region_picker.current(choice)
+        self.region_index = choice - 1 if choice else None
+        if self.region_index is None:
+            options = self.new_region_options
+        else:
+            region = self.current.regions[self.region_index]
+            options = {"feather": region.feather, "strength": region.strength}
+        self.loading_mask_controls = True
+        try:
+            self.feather.set(options["feather"])
+            self.protect_strength.set(options["strength"])
+            self.feather_scale.set(options["feather"])
+        finally:
+            self.loading_mask_controls = False
+        self.schedule_preview()
+
+    def set_feather(self, value):
+        if not self.loading_mask_controls:
+            self.feather.set(round(float(value), 1))
+
+    def mask_options_changed(self, *_args):
+        if self.loading_mask_controls:
+            return
+        region = self.current.regions[self.region_index] if self.region_index is not None else None
+        options = self.region_options(region is None or region.protect, report_error=False)
+        if options is None:
+            return
+        self.loading_mask_controls = True
+        try:
+            self.feather_scale.set(options["feather"])
+        finally:
+            self.loading_mask_controls = False
+        if region is None:
+            self.new_region_options = options
+        else:
+            updated = replace(region, **options)
+            if updated != region:
+                self.current.regions[self.region_index] = updated
+                self.original.set(False)
                 self.schedule_preview()
 
     def cancel_region(self, _event=None):
@@ -616,6 +676,7 @@ class GreenscreenApp:
     def undo_region(self):
         if self.current and self.current.regions and not self.points:
             self.current.regions.pop()
+            self.refresh_region_picker()
         self.cancel_region()
 
     def transparent(self):
@@ -830,6 +891,8 @@ def self_test(app):
             assert a.getpixel((40, 40))[3] == 0 and b.getpixel((40, 40))[3] == 255
             assert b.getpixel((22, 24))[3] == 0
         app.tool.set("above")
+        first_region = app.current.regions[0]
+        app.select_region(0)
         app.feather.set(5)
         app.start_region(event(0.45, 0.4))
         app.start_region(event(0.65, 0.45))
@@ -839,6 +902,14 @@ def self_test(app):
         assert adjusted.getpixel((42, 25))[3] == 0
         assert 0 < adjusted.getpixel((42, 35))[3] < 255
         assert adjusted.getpixel((30, 29))[3] == 255
+        app.set_feather("15.0")
+        assert app.current.regions[0] == first_region
+        softened_edge = app.current.regions[-1]
+        assert softened_edge.feather == 15 and softened_edge.points == edge.points
+        adjusted = app.current.settings.render(image, [softened_edge])
+        assert adjusted.getpixel((42, 30))[3] == 0
+        assert 0 < adjusted.getpixel((42, 35))[3] < adjusted.getpixel((42, 40))[3] < 255
+        assert adjusted.getpixel((42, 54))[3] == 255
 
         protect = Region(rectangle((0.59, 0.59), (0.75, 0.75)), protect=True)
         keep = Region(rectangle((0.45, 0.45), (0.76, 0.76)), keep=True)

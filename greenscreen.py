@@ -81,8 +81,14 @@ def region_mask(size, regions):
         if radius > 1:
             outside = np.asarray(ImageChops.invert(patch))
             distance = cv2.distanceTransform(outside, cv2.DIST_L2, 5)
-            weight = np.clip(1 - distance / radius, 0, 1)
-            patch = Image.fromarray(np.rint(255 * weight).astype(np.uint8))
+            distance *= -1 / radius
+            distance += 1
+            np.clip(distance, 0, 1, out=distance)
+            # Smoothstep softens both ends of the opacity ramp without blurring the image.
+            distance *= distance * (3 - 2 * distance)
+            distance *= 255
+            np.rint(distance, out=distance)
+            patch = Image.fromarray(distance.astype(np.uint8))
         if region.strength < 100:
             patch = patch.point([round(value * region.strength / 100) for value in range(256)])
         mask.paste(ImageChops.lighter(mask.crop(box), patch), box)
