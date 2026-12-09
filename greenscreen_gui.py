@@ -12,7 +12,10 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 
 from PIL import Image, ImageCms, ImageDraw, ImageOps, ImageTk
 
-from greenscreen import FORMATS, apply_regions, background_extent, composite, fit_layer, load_photo, remove_green, save_png
+from greenscreen import (
+    FORMATS, apply_regions, background_extent, composite, fit_layer, load_photo,
+    reduce_green_fringe, remove_green, save_png,
+)
 
 
 IMAGE_ERROR = (OSError, ValueError, ImageCms.PyCMSError, Image.DecompressionBombError)
@@ -30,6 +33,7 @@ class Settings:
     soft_green: int = 8
     strong_green: int = 45
     spill: int = 85
+    fringe_width: float = 0
     clear_top: float = 0
     brightness: int = 0
     warmth: int = 0
@@ -44,6 +48,7 @@ class Settings:
         keyed = photo
         if self.resolved(photo).green_key == "Zapnuto":
             keyed = remove_green(photo, self.soft_green, self.strong_green, self.spill / 100, 0, self.dark_green)
+        keyed = reduce_green_fringe(keyed, self.fringe_width, self.spill / 100)
         keyed = apply_regions(keyed, photo, regions)
         if self.clear_top:
             keyed = keyed.copy()
@@ -188,6 +193,7 @@ class GreenscreenApp:
             "soft_green": tk.IntVar(value=defaults.soft_green),
             "strong_green": tk.IntVar(value=defaults.strong_green),
             "spill": tk.IntVar(value=defaults.spill),
+            "fringe_width": tk.DoubleVar(value=defaults.fringe_width),
             "clear_top": tk.DoubleVar(value=defaults.clear_top),
             "brightness": tk.IntVar(value=defaults.brightness),
             "warmth": tk.IntVar(value=defaults.warmth),
@@ -267,13 +273,15 @@ class GreenscreenApp:
         ttk.Checkbutton(key, text="Citlivější klíčování ve stínu", variable=self.controls["dark_green"]).grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(4, 6))
         values = [("soft_green", "Měkký práh", 0, 254, 1), ("strong_green", "Silný práh", 1, 255, 1),
-                  ("spill", "Potlačení odlesku (%)", 0, 100, 5), ("clear_top", "Smazat shora (%)", 0, 100, 0.5)]
+                  ("spill", "Potlačení odlesku (%)", 0, 100, 5),
+                  ("fringe_width", "Korekce lemu – šířka (%)", 0, 5, 0.2),
+                  ("clear_top", "Smazat shora (%)", 0, 100, 0.5)]
         for row, (name, label, minimum, maximum, increment) in enumerate(values, start=2):
             ttk.Label(key, text=label).grid(row=row, column=0, sticky="w", pady=2)
             ttk.Spinbox(key, from_=minimum, to=maximum, increment=increment, width=5,
                         textvariable=self.controls[name]).grid(row=row, column=1, padx=(8, 0), sticky="e")
         ttk.Button(key, text="Použít nastavení u všech", command=self.apply_all).grid(
-            row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+            row=7, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
         for label, value in (("Mnohoúhelník", "polygon"), ("Obdélník", "rectangle"),
                              ("Ořez nad hranou", "above"), ("Ořez pod hranou", "below")):
@@ -409,7 +417,8 @@ class GreenscreenApp:
             self.instructions.set("Zadejte číselné hodnoty nastavení.")
             return False
         if (not 0 <= settings.soft_green < settings.strong_green <= 255
-                or not 0 <= settings.spill <= 100 or not 0 <= settings.clear_top <= 100
+                or not 0 <= settings.spill <= 100 or not 0 <= settings.fringe_width <= 5
+                or not 0 <= settings.clear_top <= 100
                 or not -50 <= settings.brightness <= 100 or not -50 <= settings.warmth <= 50):
             self.instructions.set("Zkontrolujte rozsah hodnot. Měkký práh musí být nižší než silný.")
             return False
@@ -826,6 +835,16 @@ class GreenscreenApp:
 
 def self_test(app):
     app.root.update()
+    fringe = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+    ImageDraw.Draw(fringe).rectangle((35, 40, 120, 120), fill=(152, 145, 88, 255))
+    cleaned = Settings(spill=100, fringe_width=5).render(fringe, ())
+    assert cleaned.getchannel("A").tobytes() == fringe.getchannel("A").tobytes()
+    assert cleaned.getpixel((35, 75)) == (152, 137, 88, 255)
+    assert cleaned.getpixel((80, 80)) == fringe.getpixel((80, 80))
+    protected = Region(rectangle((0.2, 0.4), (0.25, 0.55)), protect=True)
+    cleaned = Settings(spill=100, fringe_width=5).render(fringe, (protected,))
+    assert cleaned.getpixel((35, 75)) == fringe.getpixel((35, 75))
+
     image = Image.new("RGBA", (80, 80), (12, 180, 83, 255))
     ImageDraw.Draw(image).rectangle((20, 20, 60, 60), fill=(220, 120, 100, 255))
     image.paste((12, 24, 12, 255), (48, 48, 60, 60))

@@ -58,14 +58,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: Greenscreen-Windows-x64
-      - name: Publish Windows 1.1.2
+      - name: Publish Windows 1.1.3
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view v1.1.2 --repo "$GH_REPO" >/dev/null 2>&1; then
+          if gh release view v1.1.3 --repo "$GH_REPO" >/dev/null 2>&1; then
             exit 0
           fi
-          gh release create v1.1.2 'Greenscreen.exe#Greenscreen.exe (Windows x64)' \
-            --repo "$GH_REPO" --target "$GITHUB_SHA" --title 'Greenscreen 1.1.2 pro Windows' \
-            --notes 'Plynulé prolnutí na hranách ručních masek s vlastním nastavením pro každou oblast a živým náhledem.'
+          gh release create v1.1.3 'Greenscreen.exe#Greenscreen.exe (Windows x64)' \
+            --repo "$GH_REPO" --target "$GITHUB_SHA" --title 'Greenscreen 1.1.3 pro Windows' \
+            --notes 'Nastavitelná korekce zeleného lemu ve vlasech a kožešině. Upravuje barvu kolem průhledných oblastí a zachovává jejich průhlednost.'

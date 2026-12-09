@@ -63,6 +63,30 @@ def remove_green(photo, soft_green, strong_green, spill, clear_top, dark_green=F
     return Image.fromarray(result)
 
 
+def reduce_green_fringe(photo, width, strength):
+    """Reduce green spill near transparent pixels without changing opacity."""
+    if not width or not strength:
+        return photo
+    pixels = np.array(photo)
+    alpha = pixels[..., 3]
+    solid = (alpha > 80).astype(np.uint8)
+    if solid.all():
+        return photo
+    distance = cv2.distanceTransform(solid, cv2.DIST_L2, 5)
+    radius = max(2, min(photo.size) * width / 100)
+    edge = (alpha > 0) & (distance < radius)
+    if not edge.any():
+        return photo
+
+    red, green, blue = pixels[..., :3][edge].astype(np.float32).T
+    # A yellow-green reflection can have more red than green. Allow for the
+    # warmer color of clean hair and fur while avoiding a blue fringe.
+    limit = np.maximum(blue, 0.76 * red + 0.24 * blue)
+    weight = np.minimum((radius - distance[edge]) / max(1, radius * 0.65), 1)
+    pixels[..., 1][edge] = np.rint(green - strength * weight * np.maximum(green - limit, 0)).astype(np.uint8)
+    return Image.fromarray(pixels)
+
+
 def region_mask(size, regions):
     """Build a union of weighted polygons, with a transition outside each edge."""
     width, height = size

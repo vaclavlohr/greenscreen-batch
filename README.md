@@ -18,7 +18,7 @@ Výstup může být JPEG, PNG nebo WebP. Automatický režim uloží běžné fo
 
 ## Aplikace pro Windows
 
-Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/v1.1.2/Greenscreen.exe) a spusťte ji dvojklikem. Python ani připojení k internetu nejsou pro práci s fotografiemi potřeba. Program je bez digitálního podpisu.
+Stáhněte [Greenscreen.exe pro Windows 10 a 11 (x64)](https://github.com/vaclavlohr/greenscreen-batch/releases/download/v1.1.3/Greenscreen.exe) a spusťte ji dvojklikem. Python ani připojení k internetu nejsou pro práci s fotografiemi potřeba. Program je bez digitálního podpisu.
 
 1. Přidejte jednotlivé fotografie nebo celou složku. Každá fotografie má vlastní nastavení a výběry.
 2. V **Maskách** odstraňte zbytky místnosti. **Mnohoúhelník** dokončete pravým tlačítkem nebo klávesou Enter. **Obdélník** vyznačte tažením myši. Klávesa Esc zruší rozpracovaný výběr.
@@ -35,6 +35,7 @@ U okraje stačí kliknout těsně uvnitř fotky nebo do tmavého prostoru kolem 
 - **Měkký přechod do pozadí:** V kartě **Masky** vyberte hotovou **Oblast** a nastavte **Prolnutí (%)** posuvníkem nebo číselným polem. Náhled se aktualizuje při změně hodnoty. U odstraněné oblasti prolnutí sahá od obrysu do zachované části fotky. Například `8 %` odpovídá přechodu širokému 58 px u fotky široké 720 px na výšku. Hodnota `0 %` vytvoří ostrou hranu, maximum je `25 %`. Přepínač **Obrysy výběrů** skryje pomocné čáry při kontrole přechodu.
 - **Odstranění celé deky:** Vyberte **Ponechat pouze výběr**, naklikejte obrys postav a rekvizit. Pokud jsou oddělené, můžete přidat další výběry. Vnitřní mezery vyznačte pomocí **Odstranit oblast**.
 - **Tmavé plátno a zelené rekvizity:** Na původní fotografii zapněte podle potřeby **Citlivější klíčování ve stínu**. Pláštěnku nebo část deštníku označte jako **Chránit před klíčováním**. Pod `100 %` se v označené oblasti částečně prolne původní obraz s výsledkem klíčování. Režim **Automaticky** u vstupu s průhledností klíčování přeskočí. Pro dohledání zbytků lze zvolit **Zapnuto**. Pro obnovení již odstraněných detailů otevřete původní fotografii.
+- **Zelený lem na vlasech a kožešině:** V kartě **Klíčování** nastavte **Korekce lemu – šířka (%)** nejprve na `1,5 %` (v poli zadejte `1.5`) a **Potlačení odlesku** na `100 %`. Korekce upravuje barvu v pásmu od průhledné části směrem do popředí. Zachovává průhlednost snímku a funguje i na již vyklíčovaných obrázcích. Nastavením šířky `0 %` ji vypnete.
 - **Voda před plameňákem, mlha nebo sníh:** Vedle pozadí načtěte průhledné PNG přes **Přidat vrstvu před fotku**. Pro vzájemné zarovnání použijte obrázek pozadí a přední vrstvu se stejným poměrem stran. Program vrstvy skládá z vybraných obrázků. Odlesky, vlnky a stíny musí obsahovat použité vrstvy.
 
 ## Spuštění ze zdrojového kódu
