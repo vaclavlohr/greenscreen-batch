@@ -34,6 +34,7 @@ class Settings:
     strong_green: int = 45
     spill: int = 85
     fringe_width: float = 0
+    match_edge_colors: bool = False
     clear_top: float = 0
     brightness: int = 0
     warmth: int = 0
@@ -48,7 +49,7 @@ class Settings:
         keyed = photo
         if self.resolved(photo).green_key == "Zapnuto":
             keyed = remove_green(photo, self.soft_green, self.strong_green, self.spill / 100, 0, self.dark_green)
-        keyed = reduce_green_fringe(keyed, self.fringe_width, self.spill / 100)
+        keyed = reduce_green_fringe(keyed, self.fringe_width, self.spill / 100, self.match_edge_colors)
         keyed = apply_regions(keyed, photo, regions)
         if self.clear_top:
             keyed = keyed.copy()
@@ -194,6 +195,7 @@ class GreenscreenApp:
             "strong_green": tk.IntVar(value=defaults.strong_green),
             "spill": tk.IntVar(value=defaults.spill),
             "fringe_width": tk.DoubleVar(value=defaults.fringe_width),
+            "match_edge_colors": tk.BooleanVar(value=defaults.match_edge_colors),
             "clear_top": tk.DoubleVar(value=defaults.clear_top),
             "brightness": tk.IntVar(value=defaults.brightness),
             "warmth": tk.IntVar(value=defaults.warmth),
@@ -280,8 +282,10 @@ class GreenscreenApp:
             ttk.Label(key, text=label).grid(row=row, column=0, sticky="w", pady=2)
             ttk.Spinbox(key, from_=minimum, to=maximum, increment=increment, width=5,
                         textvariable=self.controls[name]).grid(row=row, column=1, padx=(8, 0), sticky="e")
+        ttk.Checkbutton(key, text="Barvu lemu odvodit z popředí", variable=self.controls["match_edge_colors"],
+                        command=self.enable_fringe_width).grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
         ttk.Button(key, text="Použít nastavení u všech", command=self.apply_all).grid(
-            row=7, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+            row=8, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
         for label, value in (("Mnohoúhelník", "polygon"), ("Obdélník", "rectangle"),
                              ("Ořez nad hranou", "above"), ("Ořez pod hranou", "below")):
@@ -432,6 +436,10 @@ class GreenscreenApp:
             for photo in self.photos:
                 photo.settings = self.current.settings
             self.status.set(f"Nastavení použito u {len(self.photos)} fotografií.")
+
+    def enable_fringe_width(self):
+        if self.current and self.controls["match_edge_colors"].get() and not self.current.settings.fringe_width:
+            self.controls["fringe_width"].set(2.5)
 
     def update_instructions(self):
         if not self.current:
@@ -844,6 +852,11 @@ def self_test(app):
     protected = Region(rectangle((0.2, 0.4), (0.25, 0.55)), protect=True)
     cleaned = Settings(spill=100, fringe_width=5).render(fringe, (protected,))
     assert cleaned.getpixel((35, 75)) == fringe.getpixel((35, 75))
+    ImageDraw.Draw(fringe).rectangle((41, 40, 120, 120), fill=(152, 122, 88, 255))
+    matched = Settings(spill=100, fringe_width=5, match_edge_colors=True).render(fringe, ())
+    assert matched.getpixel((35, 75)) == (152, 124, 88, 255)
+    assert matched.getpixel((80, 80)) == fringe.getpixel((80, 80))
+    assert matched.getchannel("A").tobytes() == fringe.getchannel("A").tobytes()
 
     image = Image.new("RGBA", (80, 80), (12, 180, 83, 255))
     ImageDraw.Draw(image).rectangle((20, 20, 60, 60), fill=(220, 120, 100, 255))
@@ -854,6 +867,11 @@ def self_test(app):
         image.save(first)
         image.save(second)
         app.add_paths((first, second))
+        app.controls["match_edge_colors"].set(True)
+        app.enable_fringe_width()
+        assert app.current.settings.fringe_width == 2.5
+        app.controls["match_edge_colors"].set(False)
+        app.controls["fringe_width"].set(0)
         app.draw_preview()
 
         def event(x, y):

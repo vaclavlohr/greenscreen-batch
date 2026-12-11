@@ -63,7 +63,7 @@ def remove_green(photo, soft_green, strong_green, spill, clear_top, dark_green=F
     return Image.fromarray(result)
 
 
-def reduce_green_fringe(photo, width, strength):
+def reduce_green_fringe(photo, width, strength, match_colors=False):
     """Reduce green spill near transparent pixels without changing opacity."""
     if not width or not strength:
         return photo
@@ -83,7 +83,23 @@ def reduce_green_fringe(photo, width, strength):
     # warmer color of clean hair and fur while avoiding a blue fringe.
     limit = np.maximum(blue, 0.76 * red + 0.24 * blue)
     weight = np.minimum((radius - distance[edge]) / max(1, radius * 0.65), 1)
-    pixels[..., 1][edge] = np.rint(green - strength * weight * np.maximum(green - limit, 0)).astype(np.uint8)
+    if match_colors:
+        clean = (alpha >= 245) & (distance >= max(2, 0.9 * radius))
+        if clean.any():
+            proximity, labels = cv2.distanceTransformWithLabels((~clean).astype(np.uint8), cv2.DIST_L2, 5,
+                                                               labelType=cv2.DIST_LABEL_PIXEL)
+            samples = np.empty(int(labels.max()) + 1, dtype=np.float32)
+            sample_red, sample_green, sample_blue = pixels[..., :3][clean].astype(np.float32).T
+            sample_light = np.maximum(32, np.maximum(sample_red, sample_blue))
+            samples[labels[clean]] = (sample_green - 0.76 * sample_red - 0.24 * sample_blue) / sample_light
+            # Transfer the local color balance with a bound on the added correction.
+            edge_light = np.maximum(32, np.maximum(red, blue))
+            local_limit = 0.76 * red + 0.24 * blue + samples[labels[edge]] * edge_light + 2
+            extra = np.clip(limit - local_limit, 0, 40)
+            confidence = np.clip(2.5 - proximity[edge] / radius, 0, 1)
+            limit -= extra * confidence
+    correction = strength * weight * np.maximum(green - limit, 0)
+    pixels[..., 1][edge] = np.rint(np.maximum(green - correction, 0)).astype(np.uint8)
     return Image.fromarray(pixels)
 
 
