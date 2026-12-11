@@ -921,12 +921,13 @@ def self_test(app):
 
         app.tool.set("wand")
         app.wand_tolerance.set(5)
+        already_keyed = app.current.settings.render(image, ())
         app.start_region(event(0.5, 0.5))
         removed = app.current.regions[-1]
         assert removed.selection is not None
         cut = app.current.settings.render(image, app.current.regions)
         assert cut.getpixel((40, 40))[3] == 0
-        assert cut.getpixel((52, 52)) == image.getpixel((52, 52))
+        assert cut.getpixel((52, 52)) == already_keyed.getpixel((52, 52))
         app.mask_action.set("restore")
         app.start_region(event(0.5, 0.5))
         assert app.current.regions[-1].restore
