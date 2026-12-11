@@ -3,7 +3,9 @@
 
 import argparse
 from collections import Counter
+from dataclasses import dataclass
 from io import BytesIO
+from itertools import groupby
 from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
@@ -103,21 +105,75 @@ def reduce_green_fringe(photo, width, strength, match_colors=False):
     return Image.fromarray(pixels)
 
 
+@dataclass(frozen=True, eq=False)
+class ColorSelection:
+    mask: Image.Image
+    box: tuple
+    source_size: tuple
+    outline: tuple
+
+    def at_size(self, size):
+        left, top, right, bottom = self.box
+        x_scale, y_scale = (target / source for target, source in zip(size, self.source_size))
+        left = min(round(left * x_scale), size[0] - 1)
+        top = min(round(top * y_scale), size[1] - 1)
+        right = max(left + 1, round(right * x_scale))
+        bottom = max(top + 1, round(bottom * y_scale))
+        mask = self.mask.resize((right - left, bottom - top), Image.Resampling.NEAREST)
+        return (left, top, right, bottom), mask
+
+
+def select_by_color(original, point, tolerance):
+    """Keep the four-connected component within the CIE Lab tolerance of the seed."""
+    width, height = original.size
+    x, y = round(point[0] * (width - 1)), round(point[1] * (height - 1))
+    alpha = np.asarray(original.getchannel("A"))
+    if not alpha[y, x]:
+        return None
+
+    rgb = np.asarray(original.convert("RGB"), dtype=np.float32)
+    rgb *= 1 / 255
+    colors = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    del rgb
+    colors -= colors[y, x].copy()
+    distance_squared = np.einsum("ijk,ijk->ij", colors, colors)
+    similar = ((distance_squared <= tolerance ** 2) & (alpha > 0)).astype(np.uint8)
+    _, _, _, (left, top, w, h) = cv2.floodFill(similar, None, (x, y), 2, flags=4)
+    box = (left, top, left + w, top + h)
+    selected = (similar[top:top + h, left:left + w] == 2).astype(np.uint8) * 255
+
+    contours, _ = cv2.findContours(selected, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contour = cv2.approxPolyDP(contours[0], max(0.65, min(width, height) / 850), closed=True)
+    outline = tuple(((left + col) / max(1, width - 1), (top + row) / max(1, height - 1))
+                    for col, row in contour[:, 0])
+    return ColorSelection(Image.fromarray(selected), box, original.size, outline)
+
+
 def region_mask(size, regions):
-    """Build a union of weighted polygons, with a transition outside each edge."""
+    """Build a union of weighted masks, with a transition outside each edge."""
     width, height = size
     mask = Image.new("L", size)
     for region in regions:
-        points = [(round(x * (width - 1)), round(y * (height - 1))) for x, y in region.points]
         radius = min(size) * region.feather / 100
         margin = int(np.ceil(radius))
-        left = max(0, min(x for x, _ in points) - margin)
-        top = max(0, min(y for _, y in points) - margin)
-        right = min(width, max(x for x, _ in points) + margin + 1)
-        bottom = min(height, max(y for _, y in points) + margin + 1)
+        if region.selection is None:
+            points = [(round(x * (width - 1)), round(y * (height - 1))) for x, y in region.points]
+            inner_left = min(x for x, _ in points)
+            inner_top = min(y for _, y in points)
+            inner_right = max(x for x, _ in points) + 1
+            inner_bottom = max(y for _, y in points) + 1
+        else:
+            (inner_left, inner_top, inner_right, inner_bottom), selected = region.selection.at_size(size)
+        left = max(0, inner_left - margin)
+        top = max(0, inner_top - margin)
+        right = min(width, inner_right + margin)
+        bottom = min(height, inner_bottom + margin)
         box = (left, top, right, bottom)
         patch = Image.new("L", (right - left, bottom - top))
-        ImageDraw.Draw(patch).polygon([(x - left, y - top) for x, y in points], fill=255)
+        if region.selection is None:
+            ImageDraw.Draw(patch).polygon([(x - left, y - top) for x, y in points], fill=255)
+        else:
+            patch.paste(selected, (inner_left - left, inner_top - top))
         if radius > 1:
             outside = np.asarray(ImageChops.invert(patch))
             distance = cv2.distanceTransform(outside, cv2.DIST_L2, 5)
@@ -135,26 +191,38 @@ def region_mask(size, regions):
     return mask
 
 
+def restore_from_original(photo, original, mask):
+    restored = Image.composite(original.convert("RGBa"), photo.convert("RGBa"), mask).convert("RGBA")
+    # Preserve exact colors on either side of the feathered transition.
+    result = photo.copy()
+    result.paste(restored, mask=mask.point([0] + [255] * 255))
+    result.paste(original, mask=mask.point([0] * 255 + [255]))
+    return result
+
+
+def mask_opacity(photo, mask):
+    alpha = ImageChops.multiply(photo.getchannel("A"), mask)
+    result = photo.copy()
+    result.putalpha(alpha)
+    result.paste((0, 0, 0, 0), mask=alpha.point([255] + [0] * 255))
+    return result
+
+
 def apply_regions(photo, original, regions):
     protected = [region for region in regions if region.protect]
     kept = [region for region in regions if region.keep]
-    erased = [region for region in regions if not region.protect and not region.keep]
+    edits = (region for region in regions if not region.protect and not region.keep)
     if protected and photo is not original:
-        protection = region_mask(photo.size, protected)
-        restored = Image.composite(original.convert("RGBa"), photo.convert("RGBa"), protection).convert("RGBA")
-        # Ponechat přesné hodnoty mimo přechod, i u už průhledných PNG.
-        photo = photo.copy()
-        photo.paste(restored, mask=protection.point([0] + [255] * 255))
-        photo.paste(original, mask=protection.point([0] * 255 + [255]))
-    if kept or erased:
-        alpha = photo.getchannel("A")
-        if kept:
-            alpha = ImageChops.multiply(alpha, region_mask(photo.size, kept))
-        if erased:
-            alpha = ImageChops.multiply(alpha, ImageChops.invert(region_mask(photo.size, erased)))
-        photo = photo.copy()
-        photo.putalpha(alpha)
-        photo.paste((0, 0, 0, 0), mask=alpha.point([255] + [0] * 255))
+        photo = restore_from_original(photo, original, region_mask(photo.size, protected))
+    if kept:
+        photo = mask_opacity(photo, region_mask(photo.size, kept))
+    # Group adjacent edits of the same kind so overlapping soft masks still use their union.
+    for restore, areas in groupby(edits, key=lambda region: region.restore):
+        mask = region_mask(photo.size, areas)
+        if restore:
+            photo = restore_from_original(photo, original, mask)
+        else:
+            photo = mask_opacity(photo, ImageChops.invert(mask))
     return photo
 
 

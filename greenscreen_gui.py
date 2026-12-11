@@ -13,8 +13,8 @@ from tkinter import colorchooser, filedialog, messagebox, ttk
 from PIL import Image, ImageCms, ImageDraw, ImageOps, ImageTk
 
 from greenscreen import (
-    FORMATS, apply_regions, background_extent, composite, fit_layer, load_photo,
-    reduce_green_fringe, remove_green, save_png,
+    FORMATS, ColorSelection, apply_regions, background_extent, composite, fit_layer, load_photo,
+    reduce_green_fringe, remove_green, save_png, select_by_color,
 )
 
 
@@ -72,6 +72,8 @@ class Region:
     feather: float = 0
     strength: int = 100
     keep: bool = False
+    restore: bool = False
+    selection: ColorSelection | None = None
 
 
 @dataclass(frozen=True)
@@ -181,6 +183,7 @@ class GreenscreenApp:
         self.original = tk.BooleanVar(value=False)
         self.outlines = tk.BooleanVar(value=True)
         self.tool = tk.StringVar(value="polygon")
+        self.wand_tolerance = tk.IntVar(value=16)
         self.background_label = tk.StringVar(value="Průhledné")
         self.overlay_label = tk.StringVar()
         self.feather = tk.DoubleVar(value=self.new_region_options["feather"])
@@ -288,11 +291,18 @@ class GreenscreenApp:
             row=8, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
         for label, value in (("Mnohoúhelník", "polygon"), ("Obdélník", "rectangle"),
-                             ("Ořez nad hranou", "above"), ("Ořez pod hranou", "below")):
+                             ("Ořez nad hranou", "above"), ("Ořez pod hranou", "below"),
+                             ("Kouzelná hůlka", "wand")):
             ttk.Radiobutton(masks, text=label, value=value, variable=self.tool,
                             command=self.cancel_region).pack(anchor="w")
+        wand_options = ttk.Frame(masks)
+        wand_options.pack(anchor="w", padx=(15, 0), pady=(2, 0))
+        ttk.Label(wand_options, text="Tolerance barvy").pack(side="left", padx=(0, 6))
+        ttk.Spinbox(wand_options, from_=0, to=100, increment=2, width=5,
+                    textvariable=self.wand_tolerance).pack(side="left")
         ttk.Separator(masks).pack(fill="x", pady=6)
-        for label, action in (("Odstranit oblast", "erase"), ("Chránit před klíčováním", "protect"),
+        for label, action in (("Odstranit oblast", "erase"), ("Obnovit z původní fotky", "restore"),
+                              ("Chránit před klíčováním", "protect"),
                               ("Ponechat pouze výběr", "keep")):
             ttk.Radiobutton(masks, text=label, value=action, variable=self.mask_action,
                             command=self.cancel_region).pack(anchor="w")
@@ -302,7 +312,7 @@ class GreenscreenApp:
         self.region_picker = ttk.Combobox(options, state="readonly", width=17)
         self.region_picker.grid(row=0, column=1, columnspan=2, sticky="ew", pady=(0, 5))
         self.region_picker.bind("<<ComboboxSelected>>", lambda _event: self.select_region(self.region_picker.current()))
-        ttk.Label(options, text="Síla ochrany (%)").grid(row=1, column=0, sticky="w")
+        ttk.Label(options, text="Ochrana / obnova (%)").grid(row=1, column=0, sticky="w")
         ttk.Spinbox(options, from_=1, to=100, increment=5, width=5,
                     textvariable=self.protect_strength).grid(row=1, column=2, padx=(5, 0), sticky="e")
         ttk.Label(options, text="Prolnutí (%)").grid(row=2, column=0, sticky="w")
@@ -453,6 +463,8 @@ class GreenscreenApp:
             hint = "Klikáním vyznačte vrcholy. K okraji stačí kliknout poblíž nebo mimo fotku. Dokončete klávesou Enter nebo pravým tlačítkem."
         elif tool == "rectangle":
             hint = "Tažením myší označte obdélník. Začít i skončit můžete mimo fotku."
+        elif tool == "wand":
+            hint = "Klikněte na barvu v oblasti. Vybere se souvislá plocha. Vyšší tolerance zahrne více odstínů."
         else:
             hint = "Naklikejte hranu po viditelném úseku. K okraji stačí kliknout poblíž nebo mimo fotku. Potvrďte klávesou Enter nebo pravým tlačítkem."
         self.instructions.set(f"{len(self.current.regions)} vybraných oblastí. {hint}")
@@ -497,7 +509,12 @@ class GreenscreenApp:
                 color = "#84eea4" if region.protect else "#ffd044"
                 if region.keep:
                     color = "#f39dff"
-                self.outline((*region.points, region.points[0]), color, selected=index == self.region_index)
+                if region.restore:
+                    color = "#76cfff"
+                if len(region.points) == 1:
+                    self.mark_point(region.points[0], color)
+                else:
+                    self.outline((*region.points, region.points[0]), color, selected=index == self.region_index)
         points = sorted(self.points) if self.tool.get() in {"above", "below"} else self.points
         self.outline(points, "#5cdfff")
         for point in points:
@@ -530,7 +547,7 @@ class GreenscreenApp:
 
     def show_edge_point(self, event):
         self.hide_edge_point(event)
-        if self.tabs.select() == str(self.back_tab):
+        if self.tabs.select() == str(self.back_tab) or self.tool.get() == "wand":
             return
         point = self.point(event, for_mask=True)
         if point is not None and (0 in point or 1 in point):
@@ -552,7 +569,8 @@ class GreenscreenApp:
 
     def start_region(self, event):
         background = self.tabs.select() == str(self.back_tab)
-        point = self.point(event, for_mask=not background)
+        tool = self.tool.get()
+        point = self.point(event, for_mask=not background and tool != "wand")
         if point is None:
             return
         self.canvas.focus_set()
@@ -561,7 +579,9 @@ class GreenscreenApp:
             return
         if self.region_index is not None:
             self.select_region(0)
-        if self.tool.get() == "rectangle":
+        if tool == "wand":
+            self.wand_select(point)
+        elif tool == "rectangle":
             self.drag_start = point
         else:
             if not self.points or self.points[-1] != point:
@@ -610,24 +630,41 @@ class GreenscreenApp:
         else:
             self.instructions.set("Mnohoúhelník potřebuje alespoň tři různé vrcholy.")
 
-    def region_options(self, protect, report_error=True):
+    def wand_select(self, point):
+        try:
+            tolerance = self.wand_tolerance.get()
+        except tk.TclError:
+            tolerance = -1
+        if not 0 <= tolerance <= 100:
+            self.instructions.set("Zadejte toleranci barvy od 0 do 100.")
+            return
+        selection = select_by_color(self.source, point, tolerance)
+        if selection is None:
+            self.instructions.set("Původní fotka je v tomto bodě průhledná. Klikněte na místo s obrazem.")
+            return
+        self.original.set(False)
+        self.add_region(selection.outline, selection=selection)
+
+    def region_options(self, use_strength, report_error=True):
         try:
             feather = self.feather.get()
-            strength = self.protect_strength.get() if protect else 100
+            strength = self.protect_strength.get() if use_strength else 100
             if 0 <= feather <= MAX_FEATHER and 1 <= strength <= 100:
                 return {"feather": feather, "strength": strength}
         except (tk.TclError, ValueError):
             pass
         if report_error:
-            self.instructions.set(f"Prolnutí musí být 0–{MAX_FEATHER} % a síla ochrany 1–100 %.")
+            self.instructions.set(f"Prolnutí musí být 0–{MAX_FEATHER} % a ochrana nebo obnova 1–100 %.")
         return None
 
-    def add_region(self, points, allow_protect=True):
+    def add_region(self, points, allow_protect=True, selection=None):
         action = self.mask_action.get() if allow_protect else "erase"
         protect = action == "protect"
-        options = self.region_options(protect)
+        restore = action == "restore"
+        options = self.region_options(protect or restore)
         if options is not None:
-            self.current.regions.append(Region(points, protect=protect, keep=action == "keep", **options))
+            self.current.regions.append(Region(points, protect=protect, keep=action == "keep",
+                                               restore=restore, selection=selection, **options))
             self.cancel_region()
             self.refresh_region_picker()
 
@@ -636,6 +673,10 @@ class GreenscreenApp:
         names = ["Nová oblast"]
         for index, region in enumerate(regions, start=1):
             action = "Ochrana" if region.protect else "Ponechání" if region.keep else "Odstranění"
+            if region.restore:
+                action = "Obnova"
+            if region.selection is not None:
+                action += " · hůlka"
             names.append(f"{index}. {action}")
         self.region_picker.configure(values=names)
         self.select_region(len(regions))
@@ -665,7 +706,7 @@ class GreenscreenApp:
         if self.loading_mask_controls:
             return
         region = self.current.regions[self.region_index] if self.region_index is not None else None
-        options = self.region_options(region is None or region.protect, report_error=False)
+        options = self.region_options(region is None or region.protect or region.restore, report_error=False)
         if options is None:
             return
         self.loading_mask_controls = True
@@ -877,6 +918,28 @@ def self_test(app):
         def event(x, y):
             left, top, width, height = app.bounds
             return SimpleNamespace(x=round(left + x * (width - 1)), y=round(top + y * (height - 1)))
+
+        app.tool.set("wand")
+        app.wand_tolerance.set(5)
+        app.start_region(event(0.5, 0.5))
+        removed = app.current.regions[-1]
+        assert removed.selection is not None
+        cut = app.current.settings.render(image, app.current.regions)
+        assert cut.getpixel((40, 40))[3] == 0
+        assert cut.getpixel((52, 52)) == image.getpixel((52, 52))
+        app.mask_action.set("restore")
+        app.start_region(event(0.5, 0.5))
+        assert app.current.regions[-1].restore
+        restored = app.current.settings.render(image, app.current.regions)
+        assert restored.getpixel((40, 40)) == image.getpixel((40, 40))
+        assert restored.getpixel((5, 5))[3] == 0
+        app.draw_preview()
+        app.mask_action.set("erase")
+        app.start_region(event(0.5, 0.5))
+        assert app.current.settings.render(image, app.current.regions).getpixel((40, 40))[3] == 0
+        for _ in range(3):
+            app.undo_region()
+        app.tool.set("polygon")
 
         left, top, width, height = app.bounds
         near = SimpleNamespace(x=left + 3, y=top + height // 2, state=0)
