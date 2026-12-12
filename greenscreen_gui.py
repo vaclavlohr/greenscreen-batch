@@ -7,6 +7,10 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
 import sys
+import os
+import subprocess
+import json
+from PIL import ImageChops
 import numpy as np
 import cv2
 import tkinter as tk
@@ -38,6 +42,85 @@ def refine_alpha(mask, close, feather):
         sigma = max(.1, min(mask.size) * feather / 100)
         a = cv2.GaussianBlur(a, (0, 0), sigma)
     return Image.fromarray(a)
+
+
+def apply_alpha_numpy(photo, mask):
+    pixels = np.array(photo.convert("RGBA"))
+    a = np.asarray(mask.convert("L"), dtype=np.uint16)
+    pixels[..., 3] = ((pixels[..., 3].astype(np.uint16) * a + 127) // 255).astype(np.uint8)
+    return Image.fromarray(pixels)
+
+
+def tone_numpy(photo, brightness, warmth, contrast, gamma, saturation):
+    pixels = np.array(photo.convert("RGBA"))
+    # Lookup table retains the previous transfer function exactly.
+    x = np.arange(256, dtype=np.float64) / 255
+    gain = 1 + brightness / 100 + np.array([warmth/200, 0, -warmth/200])
+    lut = np.rint(255 * np.clip((x[:, None]*gain - .5)*(1+contrast/100)+.5, 0, 1)**(1/gamma)).astype(np.uint8)
+    for channel in range(3):
+        pixels[..., channel] = lut[pixels[..., channel], channel]
+    if saturation:
+        rgb = pixels[..., :3].astype(np.float32)
+        gray = rgb @ np.array([.299, .587, .114], dtype=np.float32)
+        pixels[..., :3] = np.rint(np.clip(gray[..., None]+(rgb-gray[..., None])*(1+saturation/100),0,255)).astype(np.uint8)
+    return Image.fromarray(pixels)
+
+
+def guided_alpha(photo, mask, radius):
+    # Local linear guided matting: estimate opacity from RGB and the initial mask.
+    # Known foreground/background outside the uncertainty band remain unchanged.
+    if not radius:
+        return mask
+    rgb = np.asarray(photo.convert("RGB"), dtype=np.float32)/255
+    a = np.asarray(mask, dtype=np.float32)/255
+    r = max(1, round(min(photo.size)*radius/100))
+    k = (2*r+1, 2*r+1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, k)
+    fg = cv2.erode((a >= .98).astype(np.uint8), kernel).astype(bool)
+    bg = cv2.erode((a <= .02).astype(np.uint8), kernel).astype(bool)
+    # Three channel guided regression, averaged to avoid large per-pixel matrices.
+    mean = lambda x: cv2.boxFilter(x, -1, k, normalize=True)
+    ma = mean(a)
+    out = np.zeros_like(a)
+    for i in range(3):
+        c = rgb[..., i]
+        mc = mean(c)
+        slope = (mean(c*a)-mc*ma)/(np.maximum(mean(c*c)-mc*mc, 0)+.001)
+        out += mean(slope)*c + mean(ma-slope*mc)
+    out = np.clip(out/3,0,1)
+    out[fg] = 1
+    out[bg] = 0
+    return Image.fromarray(np.rint(out*255).astype(np.uint8))
+
+
+# Executed by a separate, user-selected Python environment containing SAM 2.
+SAM_WORKER = r"""
+import sys
+import numpy as np
+from PIL import Image
+import torch
+from sam2.build_sam import build_sam2
+from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
+source, checkpoint, output = sys.argv[1:]
+im = Image.open(source).convert('RGB')
+rgb = np.asarray(im)
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+model = build_sam2('configs/sam2.1/sam2.1_hiera_t.yaml', checkpoint, device=device)
+with torch.inference_mode():
+    masks = SAM2AutomaticMaskGenerator(model, points_per_side=24, points_per_batch=16).generate(rgb)
+# Greenscreen-specific proposal: retain segments dominated by non-green pixels.
+# SAM itself is class-agnostic, so the resulting union requires visual review.
+f = rgb.astype(np.int16)
+green = (f[...,1]-np.maximum(f[...,0],f[...,2])>8) & (f[...,1]>1.15*np.maximum(f[...,0],f[...,2]))
+union = np.zeros(rgb.shape[:2], dtype=bool)
+for m in masks:
+    seg = m['segmentation']
+    if seg.mean() > .001 and seg.mean() < .75 and green[seg].mean() < .25:
+        union |= seg
+if not union.any():
+    raise RuntimeError('No foreground candidate found')
+Image.fromarray(union.astype(np.uint8)*255).save(output)
+"""
 
 
 def estimate_color(rgb, brightness, gamma):
@@ -73,6 +156,7 @@ class Settings:
     mask_path: str = ""
     mask_close: float = 0
     mask_feather: float = 0
+    matting_radius: float = 0
 
     def resolved(self, photo):
         if self.green_key != "Automaticky":
@@ -87,8 +171,8 @@ class Settings:
                 alpha = mask.convert('L').resize(photo.size, Image.Resampling.LANCZOS)
             keyed = photo.copy()
             alpha = refine_alpha(alpha, self.mask_close, self.mask_feather)
-            from PIL import ImageChops
-            keyed.putalpha(ImageChops.multiply(photo.getchannel('A'), alpha))
+            alpha = guided_alpha(photo, alpha, self.matting_radius)
+            keyed = apply_alpha_numpy(photo, alpha)
         elif self.resolved(photo).green_key == "Zapnuto":
             keyed = remove_green(photo, self.soft_green, self.strong_green, self.spill / 100, 0, self.dark_green)
         if not self.mask_path:
@@ -99,17 +183,7 @@ class Settings:
             top = round(photo.height * self.clear_top / 100)
             keyed.paste((0, 0, 0, 0), (0, 0, photo.width, top))
         if self.brightness or self.warmth or self.contrast or self.gamma != 1 or self.saturation:
-            light = 1 + self.brightness / 100
-            warm = self.warmth / 200
-            lut = [max(0, min(255, round(255 * max(0, min(1, ((value / 255) * (light + tint) - .5) * (1 + self.contrast / 100) + .5)) ** (1 / self.gamma))))
-                   for tint in (warm, 0, -warm) for value in range(256)]
-            lut.extend(range(256))
-            keyed = keyed.point(lut)
-            if self.saturation:
-                from PIL import ImageEnhance
-                alpha = keyed.getchannel('A')
-                keyed = ImageEnhance.Color(keyed.convert('RGB')).enhance(1 + self.saturation / 100)
-                keyed.putalpha(alpha)
+            keyed = tone_numpy(keyed, self.brightness, self.warmth, self.contrast, self.gamma, self.saturation)
         return keyed
 
 
@@ -256,6 +330,7 @@ class GreenscreenApp:
             "mask_path": tk.StringVar(value=""),
             "mask_close": tk.DoubleVar(value=0),
             "mask_feather": tk.DoubleVar(value=0),
+            "matting_radius": tk.DoubleVar(value=0),
         }
         self.build()
         for variable in self.controls.values():
@@ -402,12 +477,13 @@ class GreenscreenApp:
         ttk.Button(light, text="Reset barev", command=self.reset_balance).grid(row=6, columnspan=2, sticky="ew")
         ttk.Button(masks, text="Načíst PNG masku…", command=self.import_mask).pack(fill="x")
         ttk.Button(masks, text="Odebrat PNG masku", command=lambda: self.controls["mask_path"].set("")).pack(fill="x")
-        for name, label in (("mask_close", "Spojení mezer (% kratší strany)"), ("mask_feather", "Prolnutí masky (%)")):
+        for name, label in (("mask_close", "Spojení mezer (% kratší strany)"), ("mask_feather", "Prolnutí masky (%)"), ("matting_radius", "Alpha matting (%)")):
             line = ttk.Frame(masks)
             line.pack(fill="x")
             ttk.Label(line, text=label).pack(side="left")
             ttk.Spinbox(line, from_=0, to=2, increment=.05, width=5, textvariable=self.controls[name]).pack(side="right")
         ttk.Button(masks, text="Exportovat alfa masku…", command=self.export_alpha).pack(fill="x")
+        ttk.Button(masks, text="SAM 2 – navrhnout masku…", command=self.run_sam).pack(fill="x")
         footer = ttk.Frame(frame)
         footer.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self.progress = ttk.Progressbar(footer, length=120)
@@ -500,7 +576,8 @@ class GreenscreenApp:
                 or not -50 <= settings.brightness <= 100 or not -50 <= settings.warmth <= 50
                 or not -100 <= settings.contrast <= 100 or not .2 <= settings.gamma <= 4
                 or not -100 <= settings.saturation <= 100
-                or not 0 <= settings.mask_close <= 2 or not 0 <= settings.mask_feather <= 2):
+                or not 0 <= settings.mask_close <= 2 or not 0 <= settings.mask_feather <= 2
+                or not 0 <= settings.matting_radius <= 2):
             self.instructions.set("Zkontrolujte rozsah hodnot. Měkký práh musí být nižší než silný.")
             return False
         self.current.settings = settings
@@ -532,6 +609,58 @@ class GreenscreenApp:
             self.controls["mask_path"].set(path)
         except IMAGE_ERROR as error:
             messagebox.showerror("Neplatná maska", str(error), parent=self.root)
+
+    def run_sam(self):
+        if self.source is None:
+            return
+        python = filedialog.askopenfilename(parent=self.root, title="Python s nainstalovaným SAM 2", filetypes=[("Python", "python.exe"), ("Všechny", "*")])
+        if not python:
+            return
+        checkpoint = filedialog.askopenfilename(parent=self.root, title="Oficiální SAM 2.1 Tiny checkpoint", filetypes=[("Model", "*.pt")])
+        if not checkpoint:
+            return
+        target = filedialog.asksaveasfilename(parent=self.root, title="Uložit návrh masky SAM 2", defaultextension=".png", filetypes=[("PNG", "*.png")])
+        if not target:
+            return
+        source_photo = self.current
+        image = self.source.copy()
+        self.status.set("SAM 2: segmentace v externím Pythonu…")
+        results = Queue()
+        def work():
+            try:
+                with TemporaryDirectory() as folder:
+                    script = Path(folder)/"sam_worker.py"
+                    src = Path(folder)/"input.png"
+                    out = Path(folder)/"mask.png"
+                    script.write_text(SAM_WORKER, encoding="utf-8")
+                    image.convert("RGB").save(src)
+                    env = os.environ.copy()
+                    env.pop("PYTHONHOME", None)
+                    env.pop("PYTHONPATH", None)
+                    proc = subprocess.run([python, str(script), str(src), checkpoint, str(out)], capture_output=True, text=True, env=env, timeout=1800, cwd=folder)
+                    if proc.returncode:
+                        raise ValueError((proc.stderr or proc.stdout)[-2500:])
+                    with Image.open(out) as mask:
+                        mask.convert("L").save(target)
+                results.put(None)
+            except Exception as error:
+                results.put(str(error))
+        def poll():
+            try:
+                error = results.get_nowait()
+            except Empty:
+                self.root.after(200, poll)
+                return
+            if error is not None:
+                self.status.set("SAM 2: chyba")
+                messagebox.showerror("SAM 2", error, parent=self.root)
+            else:
+                source_photo.settings = replace(source_photo.settings, mask_path=target)
+                if self.current is source_photo:
+                    self.controls["mask_path"].set(target)
+                self.status.set("SAM 2: návrh masky uložen; zkontrolujte výsledek.")
+        Thread(target=work, daemon=True).start()
+        self.root.after(200, poll)
 
     def export_alpha(self):
         if self.source is None or not self.settings_changed():
