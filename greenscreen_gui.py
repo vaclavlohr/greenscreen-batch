@@ -9,8 +9,6 @@ from types import SimpleNamespace
 import sys
 import os
 import subprocess
-import json
-from PIL import ImageChops
 import numpy as np
 import cv2
 import tkinter as tk
@@ -1137,6 +1135,24 @@ class GreenscreenApp:
 
 def self_test(app):
     app.root.update()
+    test_photo = Image.new("RGBA", (40, 40), (120, 80, 60, 200))
+    test_mask = Image.new("L", (40, 40), 128)
+    assert apply_alpha_numpy(test_photo, test_mask).getpixel((0,0)) == (120,80,60,100)
+    assert tone_numpy(test_photo, 0, 0, 0, 1, 0).tobytes() == test_photo.tobytes()
+    assert tone_numpy(test_photo, 50, 0, 0, 1, 0).getpixel((0,0)) == (180,120,90,200)
+    test_mask = Image.new("L", (40,40))
+    ImageDraw.Draw(test_mask).rectangle((10,10,30,30), fill=255)
+    matte = guided_alpha(test_photo, test_mask, 2)
+    assert matte.getpixel((0,0)) == 0 and matte.getpixel((20,20)) == 255
+    assert matte.size == test_photo.size
+    test_mask.putpixel((20,20),0)
+    assert refine_alpha(test_mask, 2, 0).getpixel((20,20)) == 255
+    with TemporaryDirectory() as tmp:
+        path = Path(tmp)/"small.png"
+        Image.new("L",(20,20),128).save(path)
+        out = Settings(mask_path=str(path)).render(test_photo, ())
+        assert out.getpixel((20,20)) == (120,80,60,100)
+    compile(SAM_WORKER, "<sam_worker>", "exec")
     fringe = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
     ImageDraw.Draw(fringe).rectangle((35, 40, 120, 120), fill=(152, 145, 88, 255))
     cleaned = Settings(spill=100, fringe_width=5).render(fringe, ())
