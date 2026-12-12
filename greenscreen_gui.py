@@ -1022,7 +1022,9 @@ class GreenscreenApp:
             action = "Ochrana" if region.protect else "Ponechání" if region.keep else "Odstranění"
             if region.restore:
                 action = "Obnova"
-            if region.selection is not None:
+            if isinstance(region, BrushStroke):
+                action += " · štětec"
+            elif region.selection is not None:
                 action += " · hůlka"
             names.append(f"{index}. {action}")
         self.region_picker.configure(values=names)
@@ -1053,6 +1055,8 @@ class GreenscreenApp:
         if self.loading_mask_controls:
             return
         region = self.current.regions[self.region_index] if self.region_index is not None else None
+        if isinstance(region, BrushStroke):
+            return
         options = self.region_options(region is None or region.protect or region.restore, report_error=False)
         if options is None:
             return
@@ -1075,6 +1079,9 @@ class GreenscreenApp:
         self.drag_start = None
         self.region_outline = None
         self.background_drag = None
+        self.brush_active = None
+        self.brush_points = []
+        self.brush_owner = None
         self.update_instructions()
         self.schedule_preview()
 
@@ -1326,6 +1333,14 @@ def self_test(app):
         Image.new("L",(20,20),128).save(path)
         out = Settings(mask_path=str(path)).render(test_photo, ())
         assert out.getpixel((20,20)) == (120,80,60,100)
+    erase = BrushStroke(((.25,.5),(.75,.5)), .15)
+    restore = BrushStroke(((.5,.5),), .10, True)
+    painted = apply_brushes(test_photo, test_photo, [erase])
+    assert painted.getpixel((20,20))[3] == 0
+    assert painted.getpixel((0,0)) == test_photo.getpixel((0,0))
+    assert apply_brushes(painted,test_photo,[restore]).getpixel((20,20)) == test_photo.getpixel((20,20))
+    half = replace(erase,strength=50)
+    assert 95 <= apply_brushes(test_photo,test_photo,[half]).getpixel((20,20))[3] <= 105
     compile(SAM_WORKER, "<sam_worker>", "exec")
     fringe = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
     ImageDraw.Draw(fringe).rectangle((35, 40, 120, 120), fill=(152, 145, 88, 255))
