@@ -175,14 +175,64 @@ class Settings:
             keyed = remove_green(photo, self.soft_green, self.strong_green, self.spill / 100, 0, self.dark_green)
         if not self.mask_path:
             keyed = reduce_green_fringe(keyed, self.fringe_width, self.spill / 100, self.match_edge_colors)
-        keyed = apply_regions(keyed, photo, regions)
+        keyed = apply_regions(keyed, photo, [r for r in regions if not isinstance(r, BrushStroke)])
         if self.clear_top:
             keyed = keyed.copy()
             top = round(photo.height * self.clear_top / 100)
             keyed.paste((0, 0, 0, 0), (0, 0, photo.width, top))
+        keyed = apply_brushes(keyed, photo, [r for r in regions if isinstance(r, BrushStroke)])
         if self.brightness or self.warmth or self.contrast or self.gamma != 1 or self.saturation:
             keyed = tone_numpy(keyed, self.brightness, self.warmth, self.contrast, self.gamma, self.saturation)
         return keyed
+
+
+@dataclass(frozen=True)
+class BrushStroke:
+    points: tuple
+    diameter: float
+    restore: bool = False
+    strength: int = 100
+    protect: bool = False
+    keep: bool = False
+    feather: float = 0
+    selection: object = None
+
+
+def apply_brushes(photo, original, strokes):
+    if not strokes:
+        return photo
+    from PIL import ImageChops
+    result = photo.copy()
+    w, h = photo.size
+    for stroke in strokes:
+        d = max(1, round(stroke.diameter * min(w,h)))
+        rad = d/2
+        pts = [(round(x*(w-1)), round(y*(h-1))) for x,y in stroke.points]
+        if not pts:
+            continue
+        left = max(0, int(min(x for x,y in pts)-rad-1))
+        top = max(0, int(min(y for x,y in pts)-rad-1))
+        right = min(w, int(max(x for x,y in pts)+rad+2))
+        bottom = min(h, int(max(y for x,y in pts)+rad+2))
+        if right <= left or bottom <= top:
+            continue
+        box = (left,top,right,bottom)
+        mask = Image.new("L",(right-left,bottom-top))
+        draw = ImageDraw.Draw(mask)
+        local = [(x-left,y-top) for x,y in pts]
+        if len(local)>1:
+            draw.line(local, fill=255, width=d)
+        for x,y in local:
+            draw.ellipse((x-rad,y-rad,x+rad,y+rad), fill=255)
+        if stroke.strength < 100:
+            mask = mask.point([round(i*stroke.strength/100) for i in range(256)])
+        patch = result.crop(box)
+        if stroke.restore:
+            patch = Image.composite(original.crop(box), patch, mask)
+        else:
+            patch.putalpha(ImageChops.multiply(patch.getchannel("A"), ImageChops.invert(mask)))
+        result.paste(patch,box)
+    return result
 
 
 @dataclass(frozen=True)
@@ -310,6 +360,14 @@ class GreenscreenApp:
         self.mask_action = tk.StringVar(value="erase")
         self.protect_strength = tk.IntVar(value=100)
         self.zoom = tk.DoubleVar(value=100)
+        self.view_zoom = 1.0
+        self.view_offset = (0,0)
+        self.pan_start = None
+        self.brush_size = tk.IntVar(value=50)
+        self.brush_strength = tk.IntVar(value=100)
+        self.brush_active = None
+        self.brush_points = []
+        self.brush_owner = None
         defaults = Settings()
         self.controls = {
             "green_key": tk.StringVar(value=defaults.green_key),
@@ -367,6 +425,9 @@ class GreenscreenApp:
         ttk.Checkbutton(bar, text="Originál", variable=self.original, command=self.schedule_preview).pack(side="left")
         ttk.Checkbutton(bar, text="Obrysy výběrů", variable=self.outlines,
                         command=self.schedule_preview).pack(side="left", padx=(10, 0))
+        ttk.Button(bar, text="−", command=lambda: self.change_view_zoom(.8)).pack(side="left", padx=3)
+        ttk.Button(bar, text="+", command=lambda: self.change_view_zoom(1.25)).pack(side="left")
+        ttk.Button(bar, text="Přizpůsobit", command=self.reset_view).pack(side="left", padx=3)
         self.canvas = tk.Canvas(center, background="#252b32", highlightthickness=0, takefocus=True)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", self.schedule_preview)
@@ -377,7 +438,12 @@ class GreenscreenApp:
         self.canvas.bind("<ButtonPress-1>", self.start_region)
         self.canvas.bind("<B1-Motion>", self.drag_region)
         self.canvas.bind("<ButtonRelease-1>", self.end_drag)
-        self.canvas.bind("<Button-3>", self.finish_polygon)
+        self.canvas.bind("<Button-3>", self.right_press)
+        self.canvas.bind("<B3-Motion>", self.brush_move)
+        self.canvas.bind("<ButtonRelease-3>", self.brush_end)
+        self.canvas.bind("<ButtonPress-2>", self.pan_begin)
+        self.canvas.bind("<B2-Motion>", self.pan_move)
+        self.canvas.bind("<ButtonRelease-2>", lambda event: setattr(self, "pan_start", None))
         self.canvas.bind("<Return>", self.finish_polygon)
         self.canvas.bind("<Escape>", self.cancel_region)
         self.canvas.bind("<MouseWheel>", self.zoom_with_wheel)
@@ -419,9 +485,17 @@ class GreenscreenApp:
 
         for label, value in (("Mnohoúhelník", "polygon"), ("Obdélník", "rectangle"),
                              ("Ořez nad hranou", "above"), ("Ořez pod hranou", "below"),
-                             ("Kouzelná hůlka", "wand")):
+                             ("Kouzelná hůlka", "wand"), ("Kruhový štětec", "brush")):
             ttk.Radiobutton(masks, text=label, value=value, variable=self.tool,
                             command=self.cancel_region).pack(anchor="w")
+        brush_options = ttk.Frame(masks)
+        brush_options.pack(fill="x")
+        ttk.Label(brush_options, text="Štětec (px originálu)").pack(side="left")
+        ttk.Spinbox(brush_options, from_=1, to=1000, increment=5, width=5, textvariable=self.brush_size).pack(side="right")
+        brush_opacity = ttk.Frame(masks)
+        brush_opacity.pack(fill="x")
+        ttk.Label(brush_opacity, text="Síla štětce (%)").pack(side="left")
+        ttk.Spinbox(brush_opacity, from_=1, to=100, increment=5, width=5, textvariable=self.brush_strength).pack(side="right")
         wand_options = ttk.Frame(masks)
         wand_options.pack(anchor="w", padx=(15, 0), pady=(2, 0))
         ttk.Label(wand_options, text="Tolerance barvy").pack(side="left", padx=(0, 6))
@@ -537,6 +611,10 @@ class GreenscreenApp:
     def select_photo(self, _event=None):
         selected = self.listbox.curselection()
         self.current = self.photos[selected[0]] if selected else None
+        self.view_zoom = 1.0
+        self.view_offset = (0,0)
+        self.brush_active = None
+        self.brush_points = []
         self.source = None
         self.preview_size = None
         self.bounds = None
@@ -710,7 +788,9 @@ class GreenscreenApp:
             self.instructions.set("Pozadí posunete tažením v náhledu a přiblížíte kolečkem myši.")
             return
         tool = self.tool.get()
-        if tool == "polygon":
+        if tool == "brush":
+            hint = "Levým tlačítkem zprůhledníte, pravým obnovíte originál. Kolečko přibližuje, prostřední tlačítko posouvá."
+        elif tool == "polygon":
             hint = "Klikáním vyznačte vrcholy. K okraji stačí kliknout poblíž nebo mimo fotku. Dokončete klávesou Enter nebo pravým tlačítkem."
         elif tool == "rectangle":
             hint = "Tažením myší označte obdélník. Začít i skončit můžete mimo fotku."
@@ -734,7 +814,7 @@ class GreenscreenApp:
             text = "Náhled fotografie" if not self.current else "Fotografii nelze načíst"
             self.canvas.create_text(width / 2, height / 2, fill="#e5e9ed", text=text)
             return
-        size = (max(1, width - 2 * PREVIEW_MARGIN), max(1, height - 2 * PREVIEW_MARGIN))
+        size = (max(1, round((width - 2 * PREVIEW_MARGIN)*self.view_zoom)), max(1, round((height - 2 * PREVIEW_MARGIN)*self.view_zoom)))
         if size != self.preview_size:
             self.preview_source = ImageOps.contain(self.source, size, method=Image.Resampling.LANCZOS)
             self.preview_size = size
@@ -752,11 +832,13 @@ class GreenscreenApp:
         if preview.mode == "RGBA":
             preview = composite(preview, checkerboard(preview.size))
         self.preview_image = ImageTk.PhotoImage(preview)
-        left, top = (width - preview.width) // 2, (height - preview.height) // 2
+        left, top = (width - preview.width) // 2 + self.view_offset[0], (height - preview.height) // 2 + self.view_offset[1]
         self.bounds = (left, top, preview.width, preview.height)
         self.canvas.create_image(left, top, image=self.preview_image, anchor="nw")
         if self.outlines.get():
             for index, region in enumerate(self.current.regions):
+                if isinstance(region, BrushStroke):
+                    continue
                 color = "#84eea4" if region.protect else "#ffd044"
                 if region.keep:
                     color = "#f39dff"
@@ -798,6 +880,14 @@ class GreenscreenApp:
 
     def show_edge_point(self, event):
         self.hide_edge_point(event)
+        if self.brush_mode():
+            if self.bounds and self.source:
+                try:
+                    radius = max(1, self.brush_size.get()) * self.bounds[2]/self.source.width/2
+                except tk.TclError:
+                    return
+                self.canvas.create_oval(event.x-radius,event.y-radius,event.x+radius,event.y+radius,outline="white",width=1,tags=("edge-point",))
+            return
         if self.tabs.select() == str(self.back_tab) or self.tool.get() == "wand":
             return
         point = self.point(event, for_mask=True)
@@ -819,6 +909,8 @@ class GreenscreenApp:
                                        fill=color, width=2, dash=(5, 3) if selected else ())
 
     def start_region(self, event):
+        if self.brush_mode():
+            return self.brush_begin(event, False)
         background = self.tabs.select() == str(self.back_tab)
         tool = self.tool.get()
         point = self.point(event, for_mask=not background and tool != "wand")
@@ -840,6 +932,8 @@ class GreenscreenApp:
                 self.schedule_preview()
 
     def drag_region(self, event):
+        if self.brush_active is not None:
+            return self.brush_move(event)
         if self.background_drag is not None:
             self.move_background(event)
             return
@@ -851,6 +945,8 @@ class GreenscreenApp:
             self.region_outline = self.outline((*region, region[0]), "#5cdfff")
 
     def end_drag(self, event):
+        if self.brush_active is not None:
+            return self.brush_end(event)
         if self.background_drag is not None:
             self.move_background(event)
             self.background_drag = None
@@ -1066,12 +1162,90 @@ class GreenscreenApp:
                 self.schedule_preview()
 
     def zoom_with_wheel(self, event):
+        if self.tabs.select() != str(self.back_tab):
+            self.change_view_zoom(1.2 if getattr(event,"num",0)==4 or getattr(event,"delta",0)>0 else 1/1.2, event)
+            return "break"
         if (self.current and self.current.background.image is not None and not self.original.get()
                 and self.tabs.select() == str(self.back_tab) and self.point(event) is not None):
             up = event.num == 4 or event.delta > 0
             zoom = self.current.background.zoom + (0.1 if up else -0.1)
             self.set_background(zoom=round(max(1, min(4, zoom)), 2))
             return "break"
+
+    def brush_mode(self):
+        return self.tool.get()=="brush" and self.tabs.select()!=str(self.back_tab)
+
+    def right_press(self,event):
+        if self.brush_mode():
+            return self.brush_begin(event,True)
+        return self.finish_polygon(event)
+
+    def brush_begin(self,event,restore):
+        if not self.current or not self.source or self.original.get():
+            return
+        point = self.point(event)
+        if point is None:
+            return
+        try:
+            diameter = max(1,min(1000,self.brush_size.get()))/min(self.source.size)
+            strength = max(1,min(100,self.brush_strength.get()))
+        except tk.TclError:
+            return
+        self.canvas.focus_set()
+        self.brush_owner = self.current
+        self.brush_active = BrushStroke((point,),diameter,restore,strength)
+        self.brush_points = [point]
+        self.current.regions.append(self.brush_active)
+        self.schedule_preview()
+
+    def brush_move(self,event):
+        if self.brush_active is None or self.current is not self.brush_owner:
+            return
+        point = self.point(event)
+        if point is None:
+            return
+        if point != self.brush_points[-1]:
+            self.brush_points.append(point)
+            self.brush_active = replace(self.brush_active,points=tuple(self.brush_points))
+            self.current.regions[-1] = self.brush_active
+            self.schedule_preview()
+        self.show_edge_point(event)
+
+    def brush_end(self,event):
+        if self.brush_active is None:
+            return
+        self.brush_move(event)
+        self.brush_active = None
+        self.brush_points = []
+        self.brush_owner = None
+        self.refresh_region_picker()
+        self.schedule_preview()
+
+    def reset_view(self):
+        self.view_zoom = 1.0
+        self.view_offset = (0,0)
+        self.schedule_preview()
+
+    def change_view_zoom(self,factor,event=None):
+        old = self.view_zoom
+        self.view_zoom = max(1,min(8,old*factor))
+        if self.view_zoom == 1:
+            self.view_offset=(0,0)
+        else:
+            ratio = self.view_zoom/old
+            center = (self.canvas.winfo_width()/2,self.canvas.winfo_height()/2)
+            anchor = (event.x,event.y) if event else center
+            self.view_offset=tuple(round((o+c-a)*ratio+a-c) for o,c,a in zip(self.view_offset,center,anchor))
+        self.schedule_preview()
+
+    def pan_begin(self,event):
+        self.pan_start=(event.x,event.y,self.view_offset)
+
+    def pan_move(self,event):
+        if self.pan_start is not None:
+            x,y,(ox,oy)=self.pan_start
+            self.view_offset=(ox+event.x-x,oy+event.y-y)
+            self.schedule_preview()
 
     def start_background_drag(self, event):
         background = self.current.background
