@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
 import sys
+import numpy as np
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, ttk
 
@@ -38,6 +39,10 @@ class Settings:
     clear_top: float = 0
     brightness: int = 0
     warmth: int = 0
+    contrast: int = 0
+    gamma: float = 1.0
+    saturation: int = 0
+    mask_path: str = ""
 
     def resolved(self, photo):
         if self.green_key != "Automaticky":
@@ -47,21 +52,33 @@ class Settings:
 
     def render(self, photo, regions):
         keyed = photo
-        if self.resolved(photo).green_key == "Zapnuto":
+        if self.mask_path:
+            with Image.open(self.mask_path) as mask:
+                alpha = mask.convert('L').resize(photo.size, Image.Resampling.LANCZOS)
+            keyed = photo.copy()
+            from PIL import ImageChops
+            keyed.putalpha(ImageChops.multiply(photo.getchannel('A'), alpha))
+        elif self.resolved(photo).green_key == "Zapnuto":
             keyed = remove_green(photo, self.soft_green, self.strong_green, self.spill / 100, 0, self.dark_green)
-        keyed = reduce_green_fringe(keyed, self.fringe_width, self.spill / 100, self.match_edge_colors)
+        if not self.mask_path:
+            keyed = reduce_green_fringe(keyed, self.fringe_width, self.spill / 100, self.match_edge_colors)
         keyed = apply_regions(keyed, photo, regions)
         if self.clear_top:
             keyed = keyed.copy()
             top = round(photo.height * self.clear_top / 100)
             keyed.paste((0, 0, 0, 0), (0, 0, photo.width, top))
-        if self.brightness or self.warmth:
+        if self.brightness or self.warmth or self.contrast or self.gamma != 1 or self.saturation:
             light = 1 + self.brightness / 100
             warm = self.warmth / 200
-            lut = [max(0, min(255, round(value * (light + tint))))
+            lut = [max(0, min(255, round(255 * max(0, min(1, ((value / 255) * (light + tint) - .5) * (1 + self.contrast / 100) + .5)) ** (1 / self.gamma))))
                    for tint in (warm, 0, -warm) for value in range(256)]
             lut.extend(range(256))
             keyed = keyed.point(lut)
+            if self.saturation:
+                from PIL import ImageEnhance
+                alpha = keyed.getchannel('A')
+                keyed = ImageEnhance.Color(keyed.convert('RGB')).enhance(1 + self.saturation / 100)
+                keyed.putalpha(alpha)
         return keyed
 
 
@@ -202,6 +219,10 @@ class GreenscreenApp:
             "clear_top": tk.DoubleVar(value=defaults.clear_top),
             "brightness": tk.IntVar(value=defaults.brightness),
             "warmth": tk.IntVar(value=defaults.warmth),
+            "contrast": tk.IntVar(value=0),
+            "gamma": tk.DoubleVar(value=1),
+            "saturation": tk.IntVar(value=0),
+            "mask_path": tk.StringVar(value=""),
         }
         self.build()
         for variable in self.controls.values():
@@ -339,11 +360,15 @@ class GreenscreenApp:
         ttk.Button(back, text="Přidat vrstvu před fotku…", command=self.choose_overlay).pack(fill="x", pady=2)
         ttk.Button(back, text="Odebrat přední vrstvu", command=self.clear_overlay).pack(fill="x", pady=2)
 
-        for row, (label, name) in enumerate((("Jas popředí (%)", "brightness"), ("Teplota barev", "warmth"))):
+        for row, (label, name, lo, hi, step) in enumerate((("Jas popředí (%)", "brightness", -50, 100, 5), ("Teplota barev", "warmth", -50, 50, 5), ("Kontrast (%)", "contrast", -100, 100, 5), ("Gamma", "gamma", .2, 4, .05), ("Sytost (%)", "saturation", -100, 100, 5))):
             ttk.Label(light, text=label).grid(row=row, column=0, sticky="w", pady=2)
-            ttk.Spinbox(light, from_=-50, to=100 if name == "brightness" else 50, increment=5, width=5,
+            ttk.Spinbox(light, from_=lo, to=hi, increment=step, width=5,
                         textvariable=self.controls[name]).grid(row=row, column=1, padx=(8, 0))
 
+        ttk.Button(light, text="Analyzovat a navrhnout korekci…", command=self.suggest_balance).grid(row=5, columnspan=2, sticky="ew")
+        ttk.Button(light, text="Reset barev", command=self.reset_balance).grid(row=6, columnspan=2, sticky="ew")
+        ttk.Button(masks, text="Načíst PNG masku…", command=self.import_mask).pack(fill="x")
+        ttk.Button(masks, text="Odebrat PNG masku", command=lambda: self.controls["mask_path"].set("")).pack(fill="x")
         footer = ttk.Frame(frame)
         footer.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         self.progress = ttk.Progressbar(footer, length=120)
@@ -376,7 +401,7 @@ class GreenscreenApp:
             path = path.resolve()
             if path not in seen:
                 seen.add(path)
-                settings = self.current.settings if self.current else Settings()
+                settings = replace(self.current.settings, mask_path="") if self.current else Settings()
                 self.photos.append(Photo(path, settings))
                 self.listbox.insert("end", path.name)
         if len(self.photos) > first_added:
@@ -433,7 +458,9 @@ class GreenscreenApp:
         if (not 0 <= settings.soft_green < settings.strong_green <= 255
                 or not 0 <= settings.spill <= 100 or not 0 <= settings.fringe_width <= 5
                 or not 0 <= settings.clear_top <= 100
-                or not -50 <= settings.brightness <= 100 or not -50 <= settings.warmth <= 50):
+                or not -50 <= settings.brightness <= 100 or not -50 <= settings.warmth <= 50
+                or not -100 <= settings.contrast <= 100 or not .2 <= settings.gamma <= 4
+                or not -100 <= settings.saturation <= 100):
             self.instructions.set("Zkontrolujte rozsah hodnot. Měkký práh musí být nižší než silný.")
             return False
         self.current.settings = settings
@@ -444,8 +471,47 @@ class GreenscreenApp:
     def apply_all(self):
         if self.current and self.settings_changed():
             for photo in self.photos:
-                photo.settings = self.current.settings
+                photo.settings = replace(self.current.settings, mask_path=photo.settings.mask_path)
             self.status.set(f"Nastavení použito u {len(self.photos)} fotografií.")
+
+    def import_mask(self):
+        if self.source is None:
+            return
+        path = filedialog.askopenfilename(parent=self.root, filetypes=[("PNG maska", "*.png")])
+        if not path:
+            return
+        try:
+            with Image.open(path) as mask:
+                mask.load()
+                if mask.size != self.source.size:
+                    raise ValueError(f"Maska musí mít rozměry {self.source.size}.")
+            self.controls["mask_path"].set(path)
+        except IMAGE_ERROR as error:
+            messagebox.showerror("Neplatná maska", str(error), parent=self.root)
+
+    def reset_balance(self):
+        for name in ("brightness", "warmth", "contrast", "gamma", "saturation"):
+            self.controls[name].set(getattr(Settings(), name))
+
+    def suggest_balance(self):
+        if self.source is None or not self.settings_changed():
+            return
+        settings = replace(self.current.settings, brightness=0, warmth=0, contrast=0, gamma=1, saturation=0)
+        sample = np.asarray(settings.render(self.source, self.current.regions), dtype=np.float32)
+        rgb = sample[..., :3][sample[..., 3] >= 245] / 255
+        if len(rgb) < 32:
+            messagebox.showwarning("Analýza", "Nedostatek neprůhledných pixelů.", parent=self.root)
+            return
+        lum = rgb @ np.array([.2126, .7152, .0722])
+        p10, median, p98 = np.percentile(lum, [10, 50, 98])
+        gain = float(np.clip(.90 / max(p98, .01), .5, 2))
+        brightness = round(100 * (gain - 1))
+        mid = float(np.clip(median * (1 + brightness / 100), .01, .99))
+        gamma = round(float(np.clip(np.log(mid) / np.log(.42), .6, 2.5)), 2)
+        if messagebox.askyesno("Návrh korekce", f"Jas {brightness:+d} %, gamma {gamma:.2f}, kontrast 0 %, sytost 0 %, teplota 0.\\nPercentily jasu: {p10:.3f}, {median:.3f}, {p98:.3f}.\\nPoužít návrh?", parent=self.root):
+            self.reset_balance()
+            self.controls["brightness"].set(brightness)
+            self.controls["gamma"].set(gamma)
 
     def enable_fringe_width(self):
         if self.current and self.controls["match_edge_colors"].get() and not self.current.settings.fringe_width:
